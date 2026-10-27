@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""Stand-in for the Android `emulator` binary. State lives in $FAKE_ANDROID_DIR."""
+import os, signal, sys, time
+from pathlib import Path
+
+state = Path(os.environ["FAKE_ANDROID_DIR"])
+args = sys.argv[1:]
+port = args[args.index("-port") + 1]
+serial = f"emulator-{port}"
+(state / f"{serial}.args").write_text(" ".join(args) + "\n")
+(state / f"{serial}.pid").write_text(str(os.getpid()))
+(state / f"{serial}.env").write_text(os.environ.get("ANDROID_SDK_ROOT", ""))
+# What the real emulator needs at start: the AVD must resolve to an .ini in ANDROID_AVD_HOME.
+avd = args[args.index("-avd") + 1]
+ini = Path(os.environ.get("ANDROID_AVD_HOME", "/nonexistent")) / f"{avd}.ini"
+(state / f"{serial}.ini").write_text(ini.read_text() if ini.is_file() else "")
+(state / f"{serial}.up").write_text(str(time.time()))
+
+
+def bye(*_):
+    for ext in ("up", "pid"):
+        (state / f"{serial}.{ext}").unlink(missing_ok=True)
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, bye)
+while True:
+    time.sleep(0.2)

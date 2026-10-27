@@ -101,6 +101,28 @@ cleanup() {
 trap cleanup EXIT
 ```
 
+## Android emulators
+
+`--platform android` leases a headless Android emulator the same way (default platform is `ios`; iOS output and behavior are unchanged). Needs the SDK's `emulator` and `adb`.
+
+```bash
+$SP init --android                 # list AVD names (from ~/.android/avd/*.ini) into config.android.avds; never creates one
+eval "$($SP acquire --platform android --holder-pid $$ --owner "agent-$$" --session "$SESSION" [--avd NAME] [--window])"
+# UDID=emulator-<port>  SIMULATOR_NAME=<avd>  PLATFORM=android   (also LEASE_ID, EXPIRES_AT)
+agent-device open <package> --platform android --serial "$UDID" --session "$SESSION"   # Android uses --serial, not --udid
+$SP release --lease "$LEASE_ID"    # stops the emulator
+```
+
+Rules that differ from iOS:
+
+- **One lease per AVD, clone when busy.** A second emulator of the same AVD stays `offline` in adb (measured). So when the AVD you want (or every AVD, without `--avd`) is leased, the pool copies one into a pool-made AVD `simpool-<avd>-<port>` (an APFS `cp -c` clone: instant, no extra disk until it diverges), boots that, and deletes it on release, TTL, GC, `force-release` and boot failure. The lease reports the clone's name as `SIMULATOR_NAME` and adds `CLONE_OF=<avd>`. Real AVDs are used first. `--no-clone` or `config.android.clone_on_busy: false` makes a busy AVD wait instead (exit 2 `SIM_POOL_BUSY`). Clones count toward `max_concurrent`, are never listed by `init --android` and cannot be requested by name. A clone that cannot be made exits 1 `AVD_CLONE_FAILED`.
+- **Outside emulators are never leased.** One already running that the pool did not start (Android Studio, another tool) keeps its port. If it holds an AVD (started without `-read-only`), acquiring that AVD fails with `AVD_IN_USE` (exit 1); without `--avd` the pool picks another.
+- Started with `-read-only -no-snapshot-save -no-audio -no-boot-anim -gpu swiftshader_indirect -no-window`; state is discarded on exit. The emulator is launched with the `ANDROID_SDK_ROOT` of the SDK it lives in (a stale env value makes it exit with "Broken AVD system path").
+- The lease exists before boot; the TTL restarts when boot finishes. Boot failure/timeout (`config.android.boot_timeout`, default 180 s): exit 1, lease dropped, emulator stopped.
+- `release`, TTL and dead-pid GC stop the emulator. `force-release` also stops it.
+- Config `config.android`: `avds`, `base_port` 5554, `max_port` 5584 (adb only scans 5554-5585), `max_concurrent` 4, `boot_timeout` 180, `headless` true, `gpu`. Logs: `~/.agent-sim-pool/android-logs/emulator-<port>.log`.
+- Tests: `tests/run_android_tests.sh` (fake `emulator` and `adb` in `tests/fakes/`).
+
 ## Orphan recovery (no close signal)
 
 | Layer | What happens |

@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Stand-in for `adb`: devices, getprop sys.boot_completed, emu kill."""
+import os, signal, sys, time
+from pathlib import Path
+
+state = Path(os.environ["FAKE_ANDROID_DIR"])
+delay = float(os.environ.get("FAKE_BOOT_DELAY", "0"))
+args = sys.argv[1:]
+
+
+def up_serials():
+    return sorted(p.stem for p in state.glob("emulator-*.up"))
+
+
+if args[:1] == ["devices"]:
+    print("List of devices attached")
+    for s in up_serials():
+        print(f"{s}\tdevice")
+    for s in filter(None, os.environ.get("FAKE_EXTERNAL", "").split(",")):
+        print(f"{s}\tdevice")
+    sys.exit(0)
+
+if args[:1] == ["-s"]:
+    serial, rest = args[1], args[2:]
+    up = state / f"{serial}.up"
+    if rest[:3] == ["shell", "getprop", "sys.boot_completed"]:
+        booted = up.exists() and time.time() - float(up.read_text()) >= delay
+        print("1" if booted else "")
+        sys.exit(0)
+    if rest[:3] == ["emu", "avd", "name"]:
+        args_file = state / f"{serial}.args"
+        if args_file.exists():
+            a = args_file.read_text().split()
+            print(a[a.index("-avd") + 1])
+        else:
+            print(os.environ.get("FAKE_EXTERNAL_AVD", "external_avd"))
+        print("OK")
+        sys.exit(0)
+    if rest[:2] == ["emu", "kill"]:
+        pid = state / f"{serial}.pid"
+        if pid.exists():
+            try:
+                os.kill(int(pid.read_text()), signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        print("OK: killing emulator, bye bye")
+        sys.exit(0)
+sys.exit(1)
