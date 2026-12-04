@@ -160,93 +160,6 @@ fi
 UNIT_TARGETS=$(echo "$ALL_TARGETS" | grep -E "Tests$" | grep -v "UITests" || true)
 UI_TARGETS=$(echo "$ALL_TARGETS" | grep -E "UITests$" || true)
 
-extract_test_failure_details() {
-    local test_name="$1"
-    local full_output="$2"
-    local xcresult_path="$3"
-    local method_name=$(echo "$test_name" | sed 's/.*\.//' | sed 's/()$//')
-
-    if [ "$VERBOSE" = true ]; then
-        echo "[DEBUG] Extracting failure details for: $test_name" >&2
-        echo "[DEBUG] Method name: $method_name" >&2
-        echo "[DEBUG] xcresult path: $xcresult_path" >&2
-    fi
-
-    if [ -n "$xcresult_path" ] && [ -d "$xcresult_path" ] && command -v xcrun >/dev/null 2>&1; then
-        if [ "$VERBOSE" = true ]; then
-            echo "[DEBUG] Attempting xcresulttool extraction..." >&2
-        fi
-
-        local failure_details=$(xcrun xcresulttool get --format json --path "$xcresult_path" 2>/dev/null |
-            jq -r --arg test_name "$test_name" '
-            .. | objects |
-            select(.testIdentifier? == $test_name or (.identifier? // .name? // .title?) | test($test_name)) |
-            (.failureSummary? // .message? // .issueDocument?.message? // empty)' 2>/dev/null |
-            grep -v "null" | head -5)
-
-        if [ -n "$failure_details" ] && [ "$failure_details" != "null" ] && [ "$failure_details" != "" ]; then
-            echo "$failure_details"
-            return
-        fi
-
-        local issue_details=$(xcrun xcresulttool get --format json --path "$xcresult_path" 2>/dev/null |
-            jq -r --arg test_name "$test_name" '
-            .. | objects | select(.issues?) | .issues[] |
-            select(.testCaseName? == $test_name or .message | contains($test_name)) |
-            .message' 2>/dev/null | head -3)
-
-        if [ -n "$issue_details" ] && [ "$issue_details" != "null" ] && [ "$issue_details" != "" ]; then
-            echo "$issue_details"
-            return
-        fi
-    fi
-
-    if [ "$VERBOSE" = true ]; then
-        echo "[DEBUG] Searching for error patterns in output..." >&2
-    fi
-
-    local swift_testing_errors=$(echo "$full_output" | grep -A 20 -B 5 "$method_name" |
-        grep -E "(failed|error|assertion|expectation|Issue recorded|XCTAssert)" | head -5)
-
-    if [ -n "$swift_testing_errors" ]; then
-        echo "$swift_testing_errors"
-        return
-    fi
-
-    local service_errors=$(echo "$full_output" |
-        grep -E "\[$method_name\].*❌|\[$method_name\].*failed|❌.*$method_name|error.*$method_name" | head -3)
-
-    if [ -n "$service_errors" ]; then
-        echo "$service_errors"
-        return
-    fi
-
-    local test_context=$(echo "$full_output" | grep -A 15 -B 5 "$test_name")
-    local failure_indicators=$(echo "$test_context" | grep -E "(failed|error|assertion|❌|✗|Issue recorded)" | head -3)
-
-    if [ -n "$failure_indicators" ]; then
-        echo "$failure_indicators"
-        return
-    fi
-
-    local nearby_errors=$(echo "$full_output" |
-        grep -A 50 -B 10 "Test \"$method_name\"" |
-        grep -E "(❌|failed|error|assertion)" | head -3)
-
-    if [ -n "$nearby_errors" ]; then
-        echo "$nearby_errors"
-        return
-    fi
-
-    if [ "$VERBOSE" = true ]; then
-        echo "Test failed - detailed context:"
-        echo "$test_context" | head -10
-        return
-    fi
-
-    echo "Test failed - run with --verbose for more details or individually: xcodebuild test -only-testing:\"$test_name\""
-}
-
 run_tests() {
     local target="$1"
     local name="$2"
@@ -333,7 +246,10 @@ run_tests() {
                 exit 0
             fi
         done
-    ) &
+    ) >/dev/null 2>&1 &
+    # The watcher must not inherit our stdout: its `tail -F` outlives the subshell
+    # and, when this script is piped (`| tail`), keeps the pipe open so the reader
+    # never sees EOF and the command hangs after the tests already finished.
     local tail_pid=$!
 
     # Poll: either xcodebuild finishes naturally, or the watcher drops a
@@ -381,6 +297,7 @@ run_tests() {
 
     wait "$xcb_pid" 2>/dev/null
     local exit_code=$?
+    pkill -P "$tail_pid" 2>/dev/null || true # the watcher's `tail -F`
     kill "$tail_pid" 2>/dev/null || true
     wait "$tail_pid" 2>/dev/null || true
     rm -f "${log_file}.crash"
@@ -513,150 +430,9 @@ run_tests() {
         return 1
     fi
 
-    if echo "$output" | grep -q "Test run with.*tests\? "; then
-        swift_test_summary=$(echo "$output" | grep -E "Test run with [0-9]+ tests?" | tail -1)
-
-        if [ -n "$swift_test_summary" ]; then
-            if echo "$swift_test_summary" | grep -q "✔ Test run with.*passed"; then
-                total=$(echo "$swift_test_summary" | grep -o '[0-9]\+ tests\?' | head -1 | grep -o '[0-9]\+' || echo "")
-                if [ -n "$total" ]; then
-                    passed="$total"
-                    failed="0"
-                else
-                    passed="0"
-                    failed="0"
-                fi
-            elif echo "$swift_test_summary" | grep -q "✘ Test run with.*failed"; then
-                total=$(echo "$swift_test_summary" | grep -o '[0-9]\+ tests\?' | head -1 | grep -o '[0-9]\+' || echo "")
-                issues=$(echo "$swift_test_summary" | grep -o 'with [0-9]\+ issues\?' | grep -o '[0-9]\+' || echo "")
-
-                if [ -n "$total" ] && [ -n "$issues" ]; then
-                    failed="$issues"
-                    passed=$((total - issues))
-                else
-                    passed="0"
-                    failed="0"
-                fi
-            else
-                passed="0"
-                failed="0"
-            fi
-        else
-            passed="0"
-            failed="0"
-        fi
-
-        filtered_output=$(echo "$output" | grep -E "(✔ Test.*passed|✗ Test.*failed|✘ Test.*failed|◇ Test.*started)" || true)
-    else
-        filtered_output=$(echo "$output" | grep -iE "(Test Case|Test Suite.*failed|Test Suite.*passed)" || true)
-
-        # Prefer xcodebuild's summary line (authoritative). Fall back to counting
-        # per-case outcome lines anchored on "' passed (" / "' failed (" so test
-        # method names containing "failed" (e.g. testFoo_failedLoad_bar) are not
-        # miscounted as failures.
-        executed_summary=$(echo "$output" | grep -E "Executed [0-9]+ tests?, with [0-9]+ failures?" | tail -1 || true)
-        if [ -n "$executed_summary" ]; then
-            total=$(echo "$executed_summary" | grep -oE 'Executed [0-9]+' | grep -oE '[0-9]+' || echo "0")
-            failed=$(echo "$executed_summary" | grep -oE 'with [0-9]+ failures?' | grep -oE '[0-9]+' || echo "0")
-            passed=$((total - failed))
-        else
-            passed=$(echo "$filtered_output" | grep -icE "Test Case '.*' passed \(" || true)
-            failed=$(echo "$filtered_output" | grep -icE "Test Case '.*' failed \(" || true)
-        fi
-    fi
-
-    passed=$(echo "$passed" | tr -d ' \t\n\r')
-    failed=$(echo "$failed" | tr -d ' \t\n\r')
-
-    if [ -z "$passed" ] || [ -z "$failed" ] || ! [[ "$passed" =~ ^[0-9]+$ ]] || ! [[ "$failed" =~ ^[0-9]+$ ]]; then
-        echo "⚠️ $name: Failed to parse test results"
-        echo ""
-        echo "🔍 Debug Output (last 10 lines):"
-        echo "$output" | tail -10 | sed 's/^/   /'
-        return 1
-    fi
-
-    total=$((passed + failed))
-
-    if [ "$failed" -eq 0 ] && [ "$total" -gt 0 ]; then
-        echo "✅ $name: $total tests - $passed passed, $failed failed"
-        return 0
-    elif [ "$total" -eq 0 ]; then
-        if [ "$exit_code" -eq 0 ] && echo "$output" | grep -q "\*\* TEST SUCCEEDED \*\*"; then
-            echo "✅ $name: Tests passed (0 test cases counted — xcodebuild reported success)"
-            return 0
-        fi
-        echo "⚠️ $name: No tests found or build failed"
-        if [ "$exit_code" -ne 0 ]; then
-            echo ""
-            echo "🔍 Debug Information:"
-            echo "$output" | grep -E "Testing failed|BUILD FAILED|No tests|error:|fatal error:" | head -10 | sed 's/^/   /'
-            echo ""
-            echo "🔍 Full Build Output (last 30 lines):"
-            echo "$output" | tail -30 | sed 's/^/   /'
-        fi
-        return 1
-    else
-        echo "❌ $name: $total tests - $passed passed, $failed failed"
-        echo ""
-
-        if echo "$output" | grep -q "✗.*failed\|✘.*failed\|Failing tests:"; then
-            echo "   Failed tests:"
-            if echo "$filtered_output" | grep -q "✗.*failed\|✘.*failed"; then
-                echo "$filtered_output" | grep -E "✗.*failed|✘.*failed" | sed 's/^/   - /'
-            fi
-            if echo "$output" | grep -q "Failing tests:"; then
-                echo "$output" | sed -n '/Failing tests:/,/^$/p' | grep -E "^\s*[A-Za-z].*\(\)" | sed 's/^/   - /'
-            fi
-            echo ""
-            echo "   Detailed Failures:"
-
-            if echo "$output" | grep -q "Failing tests:"; then
-                failed_tests=$(echo "$output" | sed -n '/Failing tests:/,/^$/p' | grep -E "^\s*[A-Za-z].*\(\)" | sed 's/^\s*//' | sed 's/()$//')
-            else
-                failed_tests=$(echo "$filtered_output" | grep -E "✗.*failed|✘.*failed" | sed 's/.*Test "//' | sed 's/" failed.*//')
-            fi
-        else
-            echo "   Failed tests:"
-            echo "$filtered_output" | grep -E "Test Case '.*' failed \(" | sed 's/.*Test Case /   - /' | sed 's/ failed.*//' | sed "s/'//g"
-            echo ""
-            echo "   Detailed Failures:"
-
-            failed_tests=$(echo "$filtered_output" | grep -E "Test Case '.*' failed \(" | sed 's/.*Test Case //' | sed 's/ failed.*//' | sed "s/'//g")
-        fi
-
-        xcresult_path=$(echo "$output" | grep -o '/.*\.xcresult' | tail -1)
-
-        while IFS= read -r test_name; do
-            if [ -n "$test_name" ]; then
-                echo "   📍 $test_name:"
-
-                failure_details=$(extract_test_failure_details "$test_name" "$output" "$xcresult_path")
-
-                if [ -n "$failure_details" ]; then
-                    echo "$failure_details" | while IFS= read -r error_line; do
-                        if [ -n "$error_line" ]; then
-                            clean_line=$(echo "$error_line" | sed 's/^[0-9-]* [0-9:]* *[+-][0-9]* //' | sed 's/\[.*\] //' | sed 's/❌ //')
-
-                            file_info=$(echo "$error_line" | grep -o '[^/]*\.swift:[0-9]*')
-
-                            if [ -n "$file_info" ]; then
-                                echo "      ❌ $clean_line ($file_info)"
-                            else
-                                echo "      ❌ $clean_line"
-                            fi
-                        fi
-                    done
-                else
-                    echo "      ❌ Test failed - run with --verbose or check:"
-                    echo "         xcodebuild test -only-testing:\"$test_name\" -enableCodeCoverage NO"
-                fi
-                echo ""
-            fi
-        done <<< "$failed_tests"
-
-        return 1
-    fi
+    # Counts both frameworks and fails on any failure either one, or xcodebuild,
+    # reports. See parse_results.py (tests: ../tests/run_tests.sh).
+    python3 -I "$SCRIPT_DIR/parse_results.py" "$log_file" "$exit_code" "$name"
 }
 
 overall_failures=0
