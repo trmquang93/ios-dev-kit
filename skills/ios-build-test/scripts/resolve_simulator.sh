@@ -45,15 +45,15 @@ home = Path(sys.argv[1])
 udid = sys.argv[2]
 path = home / "config.json"
 if not path.is_file():
-    sys.exit(0)
+    sys.exit(1)
 cfg = json.loads(path.read_text())
 if not cfg.get("ephemeral", {}).get("clones_only", True):
-    sys.exit(0)
+    sys.exit(1)
 templates = set(cfg.get("devices", []))
 clone = (cfg.get("ephemeral") or {}).get("clone_udid", "")
 if isinstance(clone, str) and clone.strip():
     templates.add(clone.strip())
-sys.exit(1 if udid in templates else 0)
+sys.exit(0 if udid in templates else 1)
 PY
 }
 
