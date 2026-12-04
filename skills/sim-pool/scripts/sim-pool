@@ -419,6 +419,11 @@ def is_ephemeral_udid(config: dict[str, Any], udid: str) -> bool:
     return any(e.get("udid") == udid for e in config.get("ephemeral_devices", []))
 
 
+def is_full_udid(config: dict[str, Any], udid: str) -> bool:
+    """Full clones keep every background service; slim clones (the default) do not."""
+    return any(e.get("udid") == udid and e.get("full") for e in config.get("ephemeral_devices", []))
+
+
 def simslim_available() -> bool:
     try:
         subprocess.run(
@@ -432,14 +437,25 @@ def simslim_available() -> bool:
         return False
 
 
+def device_disk_kb(udid: str) -> int:
+    """On-disk size of a CoreSimulator device dir; unknown devices sort last."""
+    path = Path.home() / "Library/Developer/CoreSimulator/Devices" / udid
+    try:
+        return int(subprocess.run(["du", "-sk", str(path)], capture_output=True, text=True, check=True).stdout.split()[0])
+    except (subprocess.CalledProcessError, FileNotFoundError, ValueError, IndexError):
+        return 1 << 60
+
+
 def resolve_clone_source_udid(config: dict[str, Any], sim_info: dict[str, dict[str, Any]]) -> str | None:
     ephem = config.get("ephemeral", {})
     preferred = (ephem.get("clone_udid") or "").strip()
     if preferred and preferred in sim_info:
         return preferred
-    for udid in config.get("devices", []):
-        if udid in sim_info:
-            return udid
+    # Clones copy the whole template, so prefer the smallest one (a booted template
+    # carries ~1.3 GB of Siri assets that every clone would inherit).
+    known = [udid for udid in config.get("devices", []) if udid in sim_info]
+    if known:
+        return min(known, key=lambda udid: (device_disk_kb(udid), known.index(udid)))
     prefix = ephem.get("name_prefix", "sim-pool-ephemeral-")
     for udid, info in sim_info.items():
         name = info.get("name", "")
@@ -488,7 +504,9 @@ def parse_clone_udid(output: str) -> str | None:
     return None
 
 
-def add_ephemeral_device(home: Path, config: dict[str, Any], udid: str, name: str, source_udid: str) -> None:
+def add_ephemeral_device(
+    home: Path, config: dict[str, Any], udid: str, name: str, source_udid: str, full: bool = False
+) -> None:
     devices = list(config.get("ephemeral_devices", []))
     if any(e.get("udid") == udid for e in devices):
         return
@@ -498,6 +516,7 @@ def add_ephemeral_device(home: Path, config: dict[str, Any], udid: str, name: st
             "name": name,
             "clone_source": source_udid,
             "created_at": now_iso(),
+            "full": full,
         }
     )
     config["ephemeral_devices"] = devices
@@ -535,10 +554,29 @@ def cleanup_ephemeral_lease(home: Path, config: dict[str, Any], lease: dict[str,
     remove_ephemeral_device(home, config, udid)
 
 
-def provision_ephemeral_simulator(home: Path, config: dict[str, Any]) -> str | None:
+def enable_photos_services(udid: str) -> None:
+    """Re-enable simslim's `photos` category (assetsd) on a fresh clone.
+
+    The slim template has assetsd disabled and clones inherit that, so Photos.app and
+    the photo picker abort on launch. Re-slimming keeps every other category disabled.
+    """
+    try:
+        subprocess.run(
+            ["simslim", "on", udid, "--except", "photos"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        err = ((getattr(exc, "stdout", "") or "") + (getattr(exc, "stderr", "") or "")).strip() or str(exc)
+        print(f"EPHEMERAL_PHOTOS_ENABLE_FAILED {udid} {err}", file=sys.stderr)
+
+
+def provision_ephemeral_simulator(home: Path, config: dict[str, Any], full: bool = False) -> str | None:
     test_udid = os.environ.get("SIM_POOL_TEST_PROVISION_UDID", "").strip()
     if test_udid:
-        add_ephemeral_device(home, config, test_udid, "test-ephemeral", "test")
+        add_ephemeral_device(home, config, test_udid, "test-ephemeral", "test", full)
         return test_udid
 
     sim_info = simctl_devices()
@@ -572,7 +610,9 @@ def provision_ephemeral_simulator(home: Path, config: dict[str, Any]) -> str | N
     if not new_udid:
         print(f"EPHEMERAL_PROVISION_FAILED could not parse clone output: {output}", file=sys.stderr)
         return None
-    add_ephemeral_device(home, config, new_udid, name, source)
+    if not full:
+        enable_photos_services(new_udid)
+    add_ephemeral_device(home, config, new_udid, name, source, full)
     return new_udid
 
 
@@ -582,7 +622,9 @@ def ephemeral_enabled_for_acquire(args: argparse.Namespace, config: dict[str, An
     return bool(config.get("ephemeral", {}).get("enabled", True))
 
 
-def should_provision_clone(args: argparse.Namespace, home: Path, config: dict[str, Any]) -> bool:
+def should_provision_clone(
+    args: argparse.Namespace, home: Path, config: dict[str, Any], full: bool = False
+) -> bool:
     if getattr(args, "no_ephemeral", False):
         return False
     if not ephemeral_enabled_for_acquire(args, config):
@@ -590,7 +632,7 @@ def should_provision_clone(args: argparse.Namespace, home: Path, config: dict[st
     if not can_provision_ephemeral(home, config):
         return False
     prefer = config["defaults"].get("prefer", DEFAULT_PREFER)
-    return pick_free_udid(home, config, None, prefer) is None
+    return pick_free_udid(home, config, None, prefer, full) is None
 
 
 def grant_lease(
@@ -608,6 +650,7 @@ def grant_lease(
     sim_info = simctl_devices()
     name = sim_info.get(udid, {}).get("name", "unknown")
     ephemeral = is_ephemeral_udid(config, udid)
+    full = is_full_udid(config, udid)
     lease = {
         "lease_id": lease_id,
         "udid": udid,
@@ -620,6 +663,7 @@ def grant_lease(
         "acquired_at": acquired_at,
         "expires_at": expires_iso,
         "ephemeral": ephemeral,
+        "full": full,
     }
     write_lease(lease_path(home, udid), lease)
     print(f"LEASE_ID={lease_id}")
@@ -627,6 +671,7 @@ def grant_lease(
     print(f"SIMULATOR_NAME={name}")
     print(f"EXPIRES_AT={expires_iso}")
     print(f"EPHEMERAL={'true' if ephemeral else 'false'}")
+    print(f"FULL={'true' if full else 'false'}")
     return EXIT_OK
 
 
@@ -649,8 +694,9 @@ def pick_free_udid(
     config: dict[str, Any],
     prefer_udid: str | None,
     prefer: str,
+    full: bool = False,
 ) -> str | None:
-    devices = leasable_udids(config)
+    devices = [u for u in leasable_udids(config) if is_full_udid(config, u) == full]
     if not devices:
         return None
     leased = leased_udids(home, config)
@@ -1207,6 +1253,7 @@ def cmd_acquire(args: argparse.Namespace, home: Path) -> int:
     prefer = defaults.get("prefer", DEFAULT_PREFER)
     deadline = time.monotonic() + timeout
     owner = args.owner or f"agent-{os.getpid()}"
+    full = bool(getattr(args, "full", False))
     while True:
         if time.monotonic() >= deadline:
             print("SIM_POOL_BUSY", file=sys.stderr)
@@ -1214,12 +1261,12 @@ def cmd_acquire(args: argparse.Namespace, home: Path) -> int:
         with pool_lock(home):
             gc(home, config)
             config = load_config(home)
-            udid = pick_free_udid(home, config, args.prefer_udid, prefer)
+            udid = pick_free_udid(home, config, args.prefer_udid, prefer, full)
             if udid:
                 return grant_lease(home, config, udid, owner, args, ttl)
-            try_ephemeral = should_provision_clone(args, home, config)
+            try_ephemeral = should_provision_clone(args, home, config, full)
         if try_ephemeral:
-            new_udid = provision_ephemeral_simulator(home, load_config(home))
+            new_udid = provision_ephemeral_simulator(home, load_config(home), full)
             if new_udid:
                 # Lease our own clone atomically: waiting for the shared pick queue lets
                 # other acquirers snipe it during the poll sleep, causing endless re-cloning.
@@ -1436,6 +1483,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_acquire.add_argument("--timeout", type=int, default=None)
     p_acquire.add_argument("--ttl", type=int, default=None)
     p_acquire.add_argument("--holder-pid", type=int, default=None)
+    p_acquire.add_argument(
+        "--full",
+        action="store_true",
+        help="Lease a full-function clone (no services disabled) instead of a slim one",
+    )
     p_acquire.add_argument(
         "--no-ephemeral",
         action="store_true",

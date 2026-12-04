@@ -19,10 +19,10 @@ Install: symlink this skill to `~/.claude/skills/sim-pool/` only.
 ## Hard rules
 
 1. **Acquire before simulator QA** — `sim-pool acquire` then use printed `UDID` for `ios-build-test` and `agent-device`.
-2. **Clones only (default)** — `devices` in config are **templates** (slim source sims). They are **never leased** for QA. Every **`acquire`** uses a free existing clone or **`simslim clone`**s from `clone_udid` / first template. **`release` drops the lease only** — clones stay in CoreSimulator until you remove them (`simslim delete <udid>` or Xcode). Set `delete_on_release: true` only if you want the pool to delete clones on release/TTL GC. Never run builds, tests, or sim-eyes on the template UDID. Disable clone-only with `clones_only: false` in config or `SIM_POOL_CLONES_ONLY=0`. Never `simctl create`.
+2. **Clones only (default)** — `devices` in config are **templates** (slim source sims). They are **never leased** for QA. Every **`acquire`** uses a free existing clone or **`simslim clone`**s from `clone_udid` / the smallest template. **`release` drops the lease only** — clones stay in CoreSimulator until you remove them (`simslim delete <udid>` or Xcode). Set `delete_on_release: true` only if you want the pool to delete clones on release/TTL GC. Never run builds, tests, or sim-eyes on the template UDID. Disable clone-only with `clones_only: false` in config or `SIM_POOL_CLONES_ONLY=0`. Never `simctl create`.
 3. **Named session** — pass `--session` to acquire; reuse on every `agent-device` command.
 4. **Renew on long QA** — `sim-pool renew --lease <id>` every ~5 min (default TTL 15 min).
-5. **Release politely** — `agent-device close` then `sim-pool release --lease <id>`. Ephemeral sims are removed on release. TTL and dead-pid GC recover if you forget.
+5. **Release politely** — `agent-device close` then `sim-pool release --lease <id>`. TTL and dead-pid GC recover if you forget.
 6. **On exit 2 (`SIM_POOL_BUSY`)** — pool and ephemeral limits exhausted, or simslim unavailable; report inconclusive.
 7. **On `LEASE_GONE`** — stop using that UDID; re-acquire or mark QA inconclusive.
 
@@ -39,6 +39,12 @@ Configured under `~/.agent-sim-pool/config.json` → `ephemeral`:
 | `max_devices` | `16` | Max ephemeral sims on disk |
 | `delete_on_release` | `false` | `true` = `simslim delete` after `release` / TTL GC (more churn). `false` = keep clone for the next `acquire` (recommended for multi-agent). |
 
+**Slim vs full:** the default clone is **slim** — `simslim` disables ~160 background services so many sims fit on one Mac. A slim sim is **not fully functional**. Observed on a slim clone: black wallpaper and blank Maps/Calendar widgets (the same sim, stock, showed wallpaper and live widgets). Only Photos is re-enabled; other features that rely on the disabled daemons (e.g. search, store; see `simslim profiles`) may also fail. If a task needs real system behavior, or a feature fails only on the sim, acquire a full sim: `$SP acquire --full …` prints `FULL=true`. A full clone is stock (0/168 services disabled), is **never** handed out for a slim acquire (and vice versa), and is heavier (1.2 GB on disk ~1 min after boot vs ~0.4 GB slim; it also runs every service, so expect more RAM/CPU). Use `--full` only when needed, `release` as soon as done, and `simslim delete` it when you no longer need it.
+
+**Keep clones minimal:** a clone is a full copy of its template, so size follows the template. A never-booted template clones to ~0.26 GB (~0.4 GB once booted and slimmed); a template that was ever booted un-slimmed carries ~1.3 GB of Siri/speech assets (`MobileAsset/AssetsV2`) into every clone (~2.4 GB each). With `clone_udid` empty, `acquire` clones the smallest template in `devices`. Never boot or slim a template; to fix a bloated one, `simslim delete` it and `simslim clone` a fresh one from a never-booted device. `simslim disk-clean` cannot remove those assets (`required-siri-assets` is measured only). Check sizes with `simslim size <udid>`.
+
+Fresh clones are re-slimmed with `simslim on <udid> --except photos` so `assetsd` runs; the slim template disables it and Photos.app / the photo picker abort without it. Clones made before this fix: run that command once on each.
+
 Permanent pool devices: one-time `simslim on <udid>` (not deleted on release).
 
 ## CLI
@@ -50,6 +56,7 @@ $SP status
 $SP init                    # discover iPhones into whitelist (no create)
 $SP acquire --holder-pid $$ --owner "agent-$$" --project "$(basename "$PWD")" --worktree "$PWD" --session "qa-$$"
 $SP acquire … --no-ephemeral   # fail with SIM_POOL_BUSY instead of cloning
+$SP acquire … --full           # full-function (unslimmed) clone; slim is the default
 $SP renew --lease <id>
 $SP release --lease <id>
 $SP gc
@@ -68,6 +75,7 @@ UDID=...
 SIMULATOR_NAME=...
 EXPIRES_AT=...
 EPHEMERAL=true|false
+FULL=true|false
 ```
 
 Exit codes: `0` ok, `2` SIM_POOL_BUSY, `1` error.
@@ -88,7 +96,7 @@ simslim boot "$UDID"
 $SP renew --lease "$LEASE_ID"   # repeat every ~5 min on long runs
 
 ad close --session "$SESSION"
-$SP release --lease "$LEASE_ID"   # deletes simulator when EPHEMERAL=true
+$SP release --lease "$LEASE_ID"   # drops the lease; the clone is kept unless delete_on_release=true
 ```
 
 Use a `trap` so release runs on failure:
@@ -127,7 +135,7 @@ Rules that differ from iOS:
 
 | Layer | What happens |
 |---|---|
-| TTL | No renew within 15 min → lease expires → next acquire/gc frees UDID; ephemeral sim deleted |
+| TTL | No renew within 15 min → lease expires → next acquire/gc frees UDID (clone deleted only if `delete_on_release=true`) |
 | Dead pid | Acquire process gone → immediate reclaim on next acquire/gc |
 | GC | Every acquire runs GC before picking a device |
 | force-release | User-approved steal when status shows a stuck lease |

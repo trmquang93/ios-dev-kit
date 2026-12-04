@@ -341,7 +341,109 @@ PY
     teardown_pool
 }
 
+# Slim templates ship with assetsd disabled and clones inherit it, so Photos.app aborts on
+# launch. A fresh clone must be re-slimmed with the `photos` category kept enabled.
+test_clone_enables_photos() {
+    setup_pool
+    fake_bin="$(mktemp -d)"
+    src="AAAA1111-1111-1111-1111-111111111111"
+    clone="C10E0000-0000-0000-0000-000000000002"
+    log="$fake_bin/simslim.log"
+    cat > "$fake_bin/xcrun" <<EOF
+#!/bin/bash
+echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-0":[{"udid":"$src","name":"iPhone 18 Pro Max","state":"Shutdown","isAvailable":true}]}}'
+EOF
+    cat > "$fake_bin/simslim" <<EOF
+#!/bin/bash
+echo "\$*" >> "$log"
+if [ "\$1" = "clone" ]; then echo "Cloned \$2 as \$3 ($clone)."; fi
+EOF
+    chmod +x "$fake_bin/xcrun" "$fake_bin/simslim"
+    python3 - "$AGENT_SIM_POOL_HOME" "$src" <<'PY'
+import json, sys
+from pathlib import Path
+home, src = Path(sys.argv[1]), sys.argv[2]
+config = json.loads((home / "config.json").read_text())
+config["devices"] = [src]
+config["ephemeral"] = {"enabled": True, "clones_only": True, "clone_udid": src}
+(home / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+PY
+    out=$(PATH="$fake_bin:$PATH" "$SIM_POOL" acquire --holder-pid $$ --owner photos --session p1 --timeout 10 2>&1)
+    if echo "$out" | grep -q "^UDID=$clone" && grep -qx "on $clone --except photos" "$log"; then
+        pass "fresh clone re-slimmed with photos category enabled"
+    else
+        fail "clone not re-slimmed with --except photos (out=$out log=$(cat "$log" 2>/dev/null))"
+    fi
+    rm -rf "$fake_bin"
+    teardown_pool
+}
+
+test_full_clone_not_slimmed() {
+    # Why: --full exists for agents that need every iOS service; slimming it would defeat that.
+    setup_pool
+    fake_bin="$(mktemp -d)"
+    src="AAAA1111-1111-1111-1111-111111111111"
+    clone="C10E0000-0000-0000-0000-000000000003"
+    log="$fake_bin/simslim.log"
+    cat > "$fake_bin/xcrun" <<EOF
+#!/bin/bash
+echo '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-0":[{"udid":"$src","name":"iPhone 18 Pro Max","state":"Shutdown","isAvailable":true}]}}'
+EOF
+    cat > "$fake_bin/simslim" <<EOF
+#!/bin/bash
+echo "\$*" >> "$log"
+if [ "\$1" = "clone" ]; then echo "Cloned \$2 as \$3 ($clone)."; fi
+EOF
+    chmod +x "$fake_bin/xcrun" "$fake_bin/simslim"
+    python3 - "$AGENT_SIM_POOL_HOME" "$src" <<'PY'
+import json, sys
+from pathlib import Path
+home, src = Path(sys.argv[1]), sys.argv[2]
+config = json.loads((home / "config.json").read_text())
+config["devices"] = [src]
+config["ephemeral"] = {"enabled": True, "clones_only": True, "clone_udid": src}
+(home / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+PY
+    out=$(PATH="$fake_bin:$PATH" "$SIM_POOL" acquire --full --holder-pid $$ --owner full --session f1 --timeout 10 2>&1)
+    if echo "$out" | grep -q "^UDID=$clone" && echo "$out" | grep -qx "FULL=true" \
+        && grep -q "^clone " "$log" && ! grep -q "^on " "$log"; then
+        pass "acquire --full leases an unslimmed clone flagged FULL=true"
+    else
+        fail "full clone wrong (out=$out log=$(cat "$log" 2>/dev/null))"
+    fi
+    rm -rf "$fake_bin"
+    teardown_pool
+}
+
+test_clone_source_prefers_smallest_template() {
+    # Why: clones copy the whole template, so a booted 2 GB template makes every clone 2 GB.
+    local out
+    out=$(python3 - "$SIM_POOL" <<'PY'
+import importlib.machinery, importlib.util, sys
+from unittest import mock
+loader = importlib.machinery.SourceFileLoader("sim_pool", sys.argv[1])
+spec = importlib.util.spec_from_loader("sim_pool", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+big, small = "AAAA", "BBBB"
+sizes = {big: 2_300_000, small: 20_000}
+info = {big: {"name": "iPhone 17"}, small: {"name": "iPhone Air"}}
+with mock.patch.object(mod, "device_disk_kb", lambda u: sizes[u]):
+    print(mod.resolve_clone_source_udid({"devices": [big, small], "ephemeral": {}}, info))
+    print(mod.resolve_clone_source_udid({"devices": [big, small], "ephemeral": {"clone_udid": big}}, info))
+PY
+)
+    if [ "$out" = "$(printf 'BBBB\nAAAA')" ]; then
+        pass "clone source prefers the smallest template; explicit clone_udid still wins"
+    else
+        fail "clone source selection wrong (out=$out)"
+    fi
+}
+
 test_acquire_and_release
+test_clone_enables_photos
+test_clone_source_prefers_smallest_template
+test_full_clone_not_slimmed
 test_missing_sim_gc
 test_live_clone_survives_gc
 test_busy_timeout
