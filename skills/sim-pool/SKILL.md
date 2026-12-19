@@ -18,7 +18,7 @@ Install: symlink this skill to `~/.claude/skills/sim-pool/` only.
 
 ## Hard rules
 
-1. **Acquire before simulator QA** — `sim-pool acquire` then use printed `UDID` for `ios-build-test` and `agent-device`.
+1. **Acquire before simulator QA** — `sim-pool acquire` then use printed `UDID` for `ios-build-test` tests and `agent-device`. A plain compile (`ios-build-test` `build.sh`) needs no lease: it builds against the generic simulator destination. `run_tests.sh` and `build.sh --device` do lease.
 2. **Clones only (default)** — `devices` in config are **templates** (slim source sims). They are **never leased** for QA. Every **`acquire`** uses a free existing clone or **`simslim clone`**s from `clone_udid` / the smallest template. **`release` drops the lease only** — clones stay in CoreSimulator until you remove them (`simslim delete <udid>` or Xcode). Set `delete_on_release: true` only if you want the pool to delete clones on release/TTL GC. Never run builds, tests, or sim-eyes on the template UDID. Disable clone-only with `clones_only: false` in config or `SIM_POOL_CLONES_ONLY=0`. Never `simctl create`.
 3. **Named session** — pass `--session` to acquire; reuse on every `agent-device` command.
 4. **Renew on long QA** — `sim-pool renew --lease <id>` every ~5 min (default TTL 15 min).
@@ -90,7 +90,7 @@ eval "$($SP acquire --holder-pid $$ --owner "agent-$$" --project "$(basename "$P
 export DEVICE_ID="$UDID"
 simslim boot "$UDID"
 
-# build + test with ios-build-test (reads DEVICE_ID from .env or env)
+# test with ios-build-test (reads DEVICE_ID from env; build.sh uses it too when exported)
 # UI with agent-device on same UDID + session
 
 $SP renew --lease "$LEASE_ID"   # repeat every ~5 min on long runs

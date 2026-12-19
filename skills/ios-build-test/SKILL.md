@@ -1,6 +1,6 @@
 ---
 name: ios-build-test
-description: Build and test any iOS Xcode project. MANDATORY for all iOS build and test operations — always use this skill's scripts instead of running xcodebuild directly. Simulator policy matches sim-pool + simslim (lease before build/test; ephemeral clone when pool busy; no stealing another agent's UDID). CRITICAL — invoke build.sh and run_tests.sh as the ONLY command in the shell; NEVER append | tee, | tail, | head, or | grep. Supports xcworkspace/xcodeproj auto-detection, Rosetta mode, Swift Testing and XCTest.
+description: Build and test any iOS Xcode project. MANDATORY for all iOS build and test operations — always use this skill's scripts instead of running xcodebuild directly. build.sh compiles against the generic simulator destination and needs no simulator or lease; run_tests.sh (and build.sh --device) lease a simulator through sim-pool + simslim (ephemeral clone when pool busy; no stealing another agent's UDID). CRITICAL — invoke build.sh and run_tests.sh as the ONLY command in the shell; NEVER append | tee, | tail, | head, or | grep. Supports xcworkspace/xcodeproj auto-detection, Rosetta mode, Swift Testing and XCTest.
 allowed-tools: Bash, Read, Write, Edit, Glob, Grep
 ---
 
@@ -37,8 +37,8 @@ ${CLAUDE_SKILL_DIR}/scripts/build.sh --scheme "nowlist" 2>&1 | grep -E "error:|s
 
 | Script | Purpose |
 |--------|---------|
-| `${CLAUDE_SKILL_DIR}/scripts/build.sh` | Compile for iOS Simulator |
-| `${CLAUDE_SKILL_DIR}/scripts/run_tests.sh` | Run XCTest / Swift Testing targets |
+| `${CLAUDE_SKILL_DIR}/scripts/build.sh` | Compile for iOS Simulator (generic destination: **no simulator lease, no boot**) |
+| `${CLAUDE_SKILL_DIR}/scripts/run_tests.sh` | Run XCTest / Swift Testing targets (needs a leased, booted simulator) |
 
 `${CLAUDE_SKILL_DIR}` resolves to the directory containing this `SKILL.md` (e.g. `~/.claude/skills/ios-build-test`).
 
@@ -48,20 +48,31 @@ ${CLAUDE_SKILL_DIR}/scripts/build.sh --scheme "nowlist" 2>&1 | grep -E "error:|s
 
 Follow these steps **every time** you build or test after code changes.
 
-### 0. Simulator — sim-pool + simslim (before build/test)
+### 0. Simulator — sim-pool + simslim (before tests)
 
-Read the **`sim-pool`** skill. `build.sh` and `run_tests.sh` enforce the same rules:
+**Compile-only builds need no simulator.** A plain `build.sh` uses `-destination 'generic/platform=iOS Simulator'`: it never calls `sim-pool acquire`, `simslim boot` or `resolve_simulator.sh`, and leaves no lease, session file or booted clone. The Mac fits only a few booted simulators, so do not lease one just to compile.
+
+| Script | Simulator |
+|--------|-----------|
+| `build.sh` | None by default. Uses a concrete leased simulator only with `--device`, or when you already exported `DEVICE_ID` (your lease). |
+| `run_tests.sh` | Always a concrete leased simulator — `xcodebuild test` rejects the generic destination ("Tests must be run on a concrete device"). |
+
+To keep the old behavior for a flow that must build for a specific device (build, then install and drive the app on that same simulator): run `build.sh --device` (it leases for you), or `sim-pool acquire` + `export DEVICE_ID` first as in the session below.
+
+**Architecture:** a generic destination has no active arch, so `build.sh` pins the host arch itself (`ARCHS=arm64 ONLY_ACTIVE_ARCH=YES`; `x86_64` with `--rosetta`). Without the pin Xcode builds arm64 + x86_64 (about 1.7x slower) and the next `run_tests.sh` recompiles the whole app. With the pin, `run_tests.sh` reuses the app build and compiles only the test bundle. A `ARCHS=...` you pass as an extra argument overrides the pin.
+
+Read the **`sim-pool`** skill. Whenever a script uses a simulator (`run_tests.sh`, `build.sh --device`) it enforces these rules:
 
 | Rule | Behavior |
 |------|----------|
 | **Clones only** | **`sim-pool acquire`** never leases the template iPhone — only a **clone**. Scripts **reject** `DEVICE_ID` if it matches a template in `~/.agent-sim-pool/config.json`. |
-| **Lease** | With `DEVICE_ID` unset, scripts call **`sim-pool acquire`** (or use `.build_logs/.sim-pool-session.env` from an earlier script run in this worktree). |
+| **Lease** | With `DEVICE_ID` unset, scripts call **`sim-pool acquire`** (or use `.build_logs/.sim-pool-session.env` from an earlier script run in this worktree). The lease belongs to the script's pid and is garbage-collected after it exits, so hold one across several scripts with an explicit `sim-pool acquire` as below. |
 | **No stealing** | If `DEVICE_ID` is set but missing from simctl, scripts **fail** — they do not auto-pick another iPhone. |
 | **Boot** | **`simslim boot "$DEVICE_ID"`** before xcodebuild (skip with `SIMSLIM_SKIP_BOOT=1`). |
 | **Ephemeral** | Busy pool → simslim clone (default); **`sim-pool release`** deletes ephemeral sims. |
 | **Legacy solo** | `SIM_POOL_SKIP=1` restores old “pick any booted iPhone” behavior (unsafe with multiple agents). |
 
-**Recommended agent session** (one lease for build + tests + UI QA):
+**Recommended agent session** when you test or drive the app (one lease for tests + UI QA; the build needs none):
 
 ```bash
 SP="${HOME}/.claude/skills/sim-pool/scripts/sim-pool"
@@ -70,9 +81,9 @@ SESSION="qa-$(basename "$PWD")-$$"
 eval "$($SP acquire --holder-pid $$ --owner "agent-$$" --project "$(basename "$PWD")" --worktree "$PWD" --session "$SESSION")"
 export DEVICE_ID="$UDID"
 export SIM_POOL_LEASE_ID="$LEASE_ID"
-# simslim boot runs inside build.sh / run_tests.sh unless already booted
+# simslim boot runs inside run_tests.sh (and build.sh --device) unless already booted
 
-${CLAUDE_SKILL_DIR}/scripts/build.sh --scheme "MyApp"
+${CLAUDE_SKILL_DIR}/scripts/build.sh --scheme "MyApp"   # exported DEVICE_ID -> builds for that simulator
 ${CLAUDE_SKILL_DIR}/scripts/run_tests.sh --scheme "MyApp" unit
 
 # … agent-device / sim-eyes on same DEVICE_ID + session …
@@ -81,7 +92,7 @@ $SP release --lease "$SIM_POOL_LEASE_ID"
 rm -f .build_logs/.sim-pool-session.env
 ```
 
-If you **omit** `export DEVICE_ID`, the first `build.sh` / `run_tests.sh` will acquire for you and write `.build_logs/.sim-pool-session.env` so the second script reuses the same UDID. You must still **`sim-pool release`** when QA ends.
+If you **omit** `export DEVICE_ID`, `run_tests.sh` (or `build.sh --device`) acquires for you and writes `.build_logs/.sim-pool-session.env` so the next script reuses the same UDID. You must still **`sim-pool release`** when QA ends. A plain `build.sh` with no `DEVICE_ID` acquires nothing.
 
 **Do not** commit `DEVICE_ID` in project `.env` on shared Macs. **Do not** use `xcrun simctl boot` — use simslim.
 
@@ -172,7 +183,8 @@ Common flags:
 | Flag | When to use |
 |------|-------------|
 | `--scheme "Name"` | Scheme differs from folder name (e.g. project `Top Music`, scheme `Top Music`) |
-| `--rosetta` | Force x86_64 simulator destination (also auto-enabled when Podfile excludes arm64 sim) |
+| `--device` | build.sh only: build for a concrete leased simulator (lease + `simslim boot`) instead of the generic destination |
+| `--rosetta` | Force x86_64: generic build pins `ARCHS=x86_64`; with `--device` the destination gets `arch=x86_64` (also auto-enabled when Podfile excludes arm64 sim) |
 | `--verbose` / `-v` | Full xcodebuild output to terminal **and** log file |
 | Extra xcodebuild args | e.g. `-configuration Release CODE_SIGNING_ALLOWED=NO` (build.sh only) |
 
@@ -243,8 +255,8 @@ ${CLAUDE_SKILL_DIR}/scripts/run_tests.sh single MyAppTests --scheme "Top Music"
 |---------|-------------------|
 | Pick workspace vs project | Prefers `*.xcworkspace` (excludes Pods) |
 | Pick scheme | `--scheme` → `.env SCHEME` → name match → first non-Pods scheme |
-| Pick simulator | `DEVICE_ID` env / sim-pool acquire / session file → **never** steal another sim |
-| Boot simulator | `simslim boot` inside scripts (see `resolve_simulator.sh`) |
+| Pick simulator | `run_tests.sh` and `build.sh --device`: `DEVICE_ID` env / sim-pool acquire / session file → **never** steal another sim. Plain `build.sh`: none (generic destination) |
+| Boot simulator | `simslim boot` inside `run_tests.sh` / `build.sh --device` (see `resolve_simulator.sh`) |
 | Isolated DerivedData | Uses project-local `.derivedData` (override with `DERIVED_DATA_PATH` in `.env`) |
 | Capture output | Writes `.build_logs/build_YYYYMMDD_HHMMSS.log` (or `.test_logs/…`) |
 | Detect silent failures | Scans log for `file:line:col: error:` even if xcodebuild exits 0 |
@@ -264,11 +276,11 @@ SCHEME=MyApp
 # SIM_POOL_SKIP=1  # solo Mac only — allow auto-pick any iPhone (not for multi-agent)
 ```
 
-**Do not** put a long-lived `DEVICE_ID` in `.env` on a shared Mac. Export it per QA session from **`sim-pool acquire`**, or let `build.sh` / `run_tests.sh` acquire once (see `.build_logs/.sim-pool-session.env`).
+**Do not** put a long-lived `DEVICE_ID` in `.env` on a shared Mac: a `DEVICE_ID` there makes `build.sh` skip the generic destination and use that simulator. Export it per QA session from **`sim-pool acquire`**, or let `run_tests.sh` acquire once (see `.build_logs/.sim-pool-session.env`).
 
 | Variable | Purpose |
 |----------|---------|
-| `DEVICE_ID` | Leased simulator UDID for this session |
+| `DEVICE_ID` | Leased simulator UDID for this session. Exported before `build.sh` = build for that simulator instead of the generic destination |
 | `SIM_POOL_LEASE_ID` | Pass to `sim-pool release` when done |
 | `SIM_POOL_SKIP=1` | Legacy: auto-pick any available iPhone |
 | `SIM_POOL_CLI` | Override path to `sim-pool` script |
@@ -337,6 +349,8 @@ The test script also detects xctest process crashes (`=== TEST PROCESS CRASHED =
 
 ### Simulator
 
+`build.sh` without `--device` and without `DEVICE_ID` skips this list: it uses `generic/platform=iOS Simulator`. Everything else (`run_tests.sh`, `build.sh --device`):
+
 1. `DEVICE_ID` in environment (from **`sim-pool acquire`**)
 2. Else `.build_logs/.sim-pool-session.env` from an earlier `build.sh` / `run_tests.sh` in this worktree
 3. Else **`sim-pool acquire`** (scripts call it automatically)
@@ -347,7 +361,7 @@ The test script also detects xctest process crashes (`=== TEST PROCESS CRASHED =
 ## Rules for agents
 
 1. **Never** call `xcodebuild` directly — use `build.sh` / `run_tests.sh`.
-2. **Simulator:** follow **`sim-pool`** — lease before build/test, `simslim boot`, `release` when done; never grab a random booted sim unless `SIM_POOL_SKIP=1`.
+2. **Simulator:** compile with plain `build.sh` (no simulator). Before `run_tests.sh` or UI QA follow **`sim-pool`** — lease, `simslim boot`, `release` when done; never grab a random booted sim unless `SIM_POOL_SKIP=1`.
 3. **Always** `cd` to the project root first.
 4. **Always wait for the script to finish** — use `block_until_ms: 300000` or higher; do not abort during quiet compiles.
 5. **Never pipe** `build.sh` or `run_tests.sh` — no `| tee`, `| tail`, `| head`, `| grep`, or `2>&1 | …` of any kind. The command string must end at the script's last argument. Read `.build_logs/` / `.test_logs/` afterward instead.
@@ -376,6 +390,8 @@ ${CLAUDE_SKILL_DIR}/scripts/build.sh --scheme "Exact Scheme Name"
 ```
 
 ### "No simulator found" / DEVICE_ID unset
+
+Only `run_tests.sh` and `build.sh --device` need a simulator; a plain `build.sh` never prints this.
 
 ```bash
 ${HOME}/.claude/skills/sim-pool/scripts/sim-pool status

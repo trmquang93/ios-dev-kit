@@ -17,8 +17,19 @@ if [ "$1" = "-list" ]; then
     printf '    Targets:\n        App\n        AppTests\n\n    Schemes:\n        App\n\n'
     exit 0
 fi
+printf '%s\n' "$*" >>"${STUB_ARGS:-/dev/null}"
 cat "$STUB_LOG"
 exit "$STUB_EXIT"
+STUB
+# sim-pool and simslim only record that they were called: build.sh must not need them.
+cat >"$WORK/bin/sim-pool" <<'STUB'
+#!/usr/bin/env bash
+echo "sim-pool $*" >>"$STUB_CALLS"
+printf 'LEASE_ID=L1\nUDID=STUB\nEPHEMERAL=false\n'
+STUB
+cat >"$WORK/bin/simslim" <<'STUB'
+#!/usr/bin/env bash
+echo "simslim $*" >>"$STUB_CALLS"
 STUB
 cat >"$WORK/bin/xcrun" <<'STUB'
 #!/usr/bin/env bash
@@ -125,6 +136,73 @@ Test Suite 'All tests' passed at 2026-01-01 00:00:00.000.
 	 Executed 3 tests, with 0 failures (0 unexpected) in 0.1 (0.1) seconds
 ** TEST FAILED **
 LOG
+
+# build.sh: a plain compile uses the generic destination and never touches a simulator.
+build() { # <xcodebuild exit> <extra env as NAME=value>... -- <build.sh args>... ; log on stdin
+    local xc="$1"; shift
+    local envs=()
+    while [ "$1" != "--" ]; do envs+=("$1"); shift; done
+    shift
+    cat >"$WORK/build.log"
+    rm -f "$WORK/calls.log" "$WORK/xcargs.log"
+    : >"$WORK/calls.log"
+    : >"$WORK/xcargs.log"
+    BUILD_OUT=$(cd "$WORK/project" && rm -rf .build_logs && env PATH="$WORK/bin:$PATH" STUB_LOG="$WORK/build.log" \
+        STUB_EXIT="$xc" STUB_ARGS="$WORK/xcargs.log" STUB_CALLS="$WORK/calls.log" \
+        SIM_POOL_CLI="$WORK/bin/sim-pool" AGENT_SIM_POOL_HOME="$WORK/pool" \
+        ${envs[@]+"${envs[@]}"} "$ROOT/scripts/build.sh" --scheme App "$@" </dev/null 2>&1)
+    BUILD_STATUS=$?
+    BUILD_CALLS=$(cat "$WORK/calls.log")
+    BUILD_XCARGS=$(cat "$WORK/xcargs.log")
+    BUILD_SESSION_FILE=$(cd "$WORK/project" && ls .build_logs/.sim-pool-session.env 2>/dev/null)
+}
+
+expect() { # <name> <ok: 0 = pass> [detail]
+    if [ "$2" = 0 ]; then
+        echo "ok   $1"
+    else
+        echo "FAIL $1"
+        [ -n "${3:-}" ] && sed 's/^/     /' <<<"$3"
+        failures=$((failures + 1))
+    fi
+}
+has() { grep -qF -- "$2" <<<"$1"; }
+
+OK_LOG='** BUILD SUCCEEDED **'
+ERR_LOG='/p/A.swift:3:5: error: cannot find x in scope
+** BUILD FAILED **'
+
+build 0 -- <<<"$OK_LOG"
+expect "build.sh default: succeeds" "$BUILD_STATUS" "$BUILD_OUT"
+expect "build.sh default: never calls sim-pool or simslim" "$([ -z "$BUILD_CALLS" ] && echo 0 || echo 1)" "$BUILD_CALLS"
+expect "build.sh default: writes no session file" "$([ -z "$BUILD_SESSION_FILE" ] && echo 0 || echo 1)" "$BUILD_SESSION_FILE"
+has "$BUILD_XCARGS" "-destination generic/platform=iOS Simulator"; expect "build.sh default: generic simulator destination" "$?" "$BUILD_XCARGS"
+has "$BUILD_XCARGS" "ONLY_ACTIVE_ARCH=YES"; expect "build.sh default: pins one arch" "$?" "$BUILD_XCARGS"
+has "$BUILD_XCARGS" "ARCHS=arm64" || has "$BUILD_XCARGS" "ARCHS=x86_64"; expect "build.sh default: ARCHS is the host arch" "$?" "$BUILD_XCARGS"
+
+build 0 -- --rosetta <<<"$OK_LOG"
+has "$BUILD_XCARGS" "ARCHS=x86_64"; expect "build.sh --rosetta: generic build pins x86_64" "$?" "$BUILD_XCARGS"
+expect "build.sh --rosetta: still no sim-pool call" "$([ -z "$BUILD_CALLS" ] && echo 0 || echo 1)" "$BUILD_CALLS"
+
+build 65 -- <<<"$ERR_LOG"
+expect "build.sh default: compile error exits 1" "$([ "$BUILD_STATUS" = 1 ] && echo 0 || echo 1)" "$BUILD_OUT"
+has "$BUILD_OUT" "/p/A.swift:3:5: error: cannot find x in scope"; expect "build.sh default: error line is printed" "$?" "$BUILD_OUT"
+has "$BUILD_OUT" "Next steps:"; expect "build.sh default: Next steps block is printed" "$?" "$BUILD_OUT"
+
+build 0 -- <<<'/p/A.swift:3:5: error: hidden
+** BUILD SUCCEEDED **'
+expect "build.sh default: error with exit 0 is still red" "$([ "$BUILD_STATUS" = 1 ] && echo 0 || echo 1)" "$BUILD_OUT"
+
+build 0 -- --device <<<"$OK_LOG"
+expect "build.sh --device: succeeds" "$BUILD_STATUS" "$BUILD_OUT"
+has "$BUILD_CALLS" "sim-pool acquire"; expect "build.sh --device: leases through sim-pool" "$?" "$BUILD_CALLS"
+has "$BUILD_CALLS" "simslim boot STUB"; expect "build.sh --device: boots the leased simulator" "$?" "$BUILD_CALLS"
+has "$BUILD_XCARGS" "-destination platform=iOS Simulator,id=STUB"; expect "build.sh --device: concrete destination" "$?" "$BUILD_XCARGS"
+has "$BUILD_XCARGS" "ARCHS=" ; expect "build.sh --device: no arch override" "$([ $? = 0 ] && echo 1 || echo 0)" "$BUILD_XCARGS"
+
+build 0 DEVICE_ID=STUB SIMSLIM_SKIP_BOOT=1 -- <<<"$OK_LOG"
+has "$BUILD_XCARGS" "-destination platform=iOS Simulator,id=STUB"; expect "build.sh with DEVICE_ID exported: concrete destination" "$?" "$BUILD_XCARGS"
+expect "build.sh with DEVICE_ID exported: no new lease" "$([ -z "$BUILD_CALLS" ] && echo 0 || echo 1)" "$BUILD_CALLS"
 
 echo
 if [ "$failures" -eq 0 ]; then echo "All gate tests passed"; else echo "$failures gate test(s) failed"; fi

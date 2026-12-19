@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROSETTA=false
 ROSETTA_CLI=false
+DEVICE_MODE=false
 VERBOSE=false
 SCHEME_FLAG=""
 EXTRA_ARGS=()
@@ -11,6 +12,10 @@ while [[ $# -gt 0 ]]; do
     case $1 in
         --rosetta)
             ROSETTA_CLI=true
+            shift
+            ;;
+        --device)
+            DEVICE_MODE=true
             shift
             ;;
         --verbose|-v)
@@ -52,10 +57,15 @@ else
     fi
 fi
 
+# Default: compile against the generic simulator destination. That needs no
+# simulator, so no sim-pool lease and no simslim boot. A concrete simulator is
+# used only with --device, or when the caller already exported DEVICE_ID (their
+# lease; products then match the destination run_tests.sh uses).
+if [ -n "${DEVICE_ID:-}" ]; then
+    DEVICE_MODE=true
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=resolve_simulator.sh
-source "$SCRIPT_DIR/resolve_simulator.sh"
-IOS_BUILD_TEST_SIM_POOL_ACQUIRED=0
 
 WORKSPACE=$(find . -maxdepth 1 -name "*.xcworkspace" ! -name "Pods.xcworkspace" | head -n 1)
 PROJECT=$(find . -maxdepth 1 -name "*.xcodeproj" ! -name "Pods.xcodeproj" | head -n 1)
@@ -96,18 +106,22 @@ else
     fi
 fi
 
-if ! ios_build_test_resolve_device_id; then
-    exit 1
-fi
-ios_build_test_boot_simulator
+if [ "$DEVICE_MODE" = true ]; then
+    # shellcheck source=resolve_simulator.sh
+    source "$SCRIPT_DIR/resolve_simulator.sh"
+    IOS_BUILD_TEST_SIM_POOL_ACQUIRED=0
+    if ! ios_build_test_resolve_device_id; then
+        exit 1
+    fi
+    ios_build_test_boot_simulator
 
-DESTINATION="platform=iOS Simulator,id=$DEVICE_ID"
+    DESTINATION="platform=iOS Simulator,id=$DEVICE_ID"
 
-if [ "$ROSETTA" = true ]; then
-    DESTINATION="${DESTINATION},arch=x86_64"
-fi
+    if [ "$ROSETTA" = true ]; then
+        DESTINATION="${DESTINATION},arch=x86_64"
+    fi
 
-SIMULATOR_NAME=$(xcrun simctl list devices available -j 2>/dev/null | DEVICE_ID="$DEVICE_ID" python3 -c "
+    SIMULATOR_NAME=$(xcrun simctl list devices available -j 2>/dev/null | DEVICE_ID="$DEVICE_ID" python3 -c "
 import json, os, sys
 target = os.environ.get('DEVICE_ID', '')
 for runtime, device_list in json.load(sys.stdin).get('devices', {}).items():
@@ -117,6 +131,24 @@ for runtime, device_list in json.load(sys.stdin).get('devices', {}).items():
             sys.exit(0)
 print('unknown')
 " || echo "unknown")
+    ARCH_ARGS=()
+else
+    DESTINATION="generic/platform=iOS Simulator"
+    SIMULATOR_NAME="none (generic destination: no lease, no boot)"
+    # A generic destination has no "active" arch, so Xcode would compile every
+    # simulator arch (arm64 + x86_64, about 1.7x the time) and the next
+    # run_tests.sh, whose concrete destination builds one arch, would recompile
+    # the whole app. Pin one arch (the host's, or x86_64 with --rosetta) so the
+    # products are the same ones a concrete destination builds and are reused.
+    if [ "$ROSETTA" = true ]; then
+        GENERIC_ARCH=x86_64
+    elif [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = "1" ]; then
+        GENERIC_ARCH=arm64
+    else
+        GENERIC_ARCH=x86_64
+    fi
+    ARCH_ARGS=(ARCHS="$GENERIC_ARCH" ONLY_ACTIVE_ARCH=YES)
+fi
 
 DERIVED_DATA_PATH="${DERIVED_DATA_PATH:-.derivedData}"
 mkdir -p "$DERIVED_DATA_PATH" .build_logs
@@ -128,9 +160,16 @@ echo "iOS build — xcodebuild (via ios-build-test build.sh)"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "  Project:     $PROJECT_FILE ($PROJECT_FLAG)"
 echo "  Scheme:      $SCHEME"
-echo "  Simulator:   ${SIMULATOR_NAME} (${DEVICE_ID})"
+if [ "$DEVICE_MODE" = true ]; then
+    echo "  Simulator:   ${SIMULATOR_NAME} (${DEVICE_ID})"
+else
+    echo "  Simulator:   ${SIMULATOR_NAME}"
+fi
 echo "  Destination: $DESTINATION"
 echo "  DerivedData: $DERIVED_DATA_PATH"
+if [ "$DEVICE_MODE" != true ]; then
+    echo "  Arch:        ${GENERIC_ARCH} only (ONLY_ACTIVE_ARCH=YES)"
+fi
 if [ "$ROSETTA" = true ]; then
     echo "  Mode:        x86_64 destination (native xcodebuild)"
 fi
@@ -152,12 +191,17 @@ echo "   Do not treat partial output as success; read the final status line."
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo ""
 
+BUILD_CMD=(xcodebuild "$PROJECT_FLAG" "$PROJECT_FILE" -scheme "$SCHEME" -destination "$DESTINATION" -derivedDataPath "$DERIVED_DATA_PATH" build)
+# ARCH_ARGS first so an explicit ARCHS=... in EXTRA_ARGS still wins.
+if [ ${#ARCH_ARGS[@]} -gt 0 ]; then
+    BUILD_CMD+=("${ARCH_ARGS[@]}")
+fi
 if [ ${#EXTRA_ARGS[@]} -gt 0 ]; then
-    BUILD_CMD=(xcodebuild "$PROJECT_FLAG" "$PROJECT_FILE" -scheme "$SCHEME" -destination "$DESTINATION" -derivedDataPath "$DERIVED_DATA_PATH" build "${EXTRA_ARGS[@]}")
-else
-    BUILD_CMD=(xcodebuild "$PROJECT_FLAG" "$PROJECT_FILE" -scheme "$SCHEME" -destination "$DESTINATION" -derivedDataPath "$DERIVED_DATA_PATH" build)
+    BUILD_CMD+=("${EXTRA_ARGS[@]}")
 fi
 
+# set -e would exit here on a failing xcodebuild and skip the error summary below.
+set +e
 if [ "$VERBOSE" = true ]; then
     "${BUILD_CMD[@]}" 2>&1 | tee "$LOG_FILE"
     BUILD_STATUS=${PIPESTATUS[0]}
@@ -165,6 +209,7 @@ else
     "${BUILD_CMD[@]}" > "$LOG_FILE" 2>&1
     BUILD_STATUS=$?
 fi
+set -e
 
 ELAPSED=$(( $(date +%s) - START_EPOCH ))
 ELAPSED_MIN=$(( ELAPSED / 60 ))
