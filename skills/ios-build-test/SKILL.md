@@ -92,7 +92,7 @@ $SP release --lease "$SIM_POOL_LEASE_ID"
 rm -f .build_logs/.sim-pool-session.env
 ```
 
-If you **omit** `export DEVICE_ID`, `run_tests.sh` (or `build.sh --device`) acquires for you and writes `.build_logs/.sim-pool-session.env` so the next script reuses the same UDID. You must still **`sim-pool release`** when QA ends. A plain `build.sh` with no `DEVICE_ID` acquires nothing.
+If you **omit** `export DEVICE_ID`, `run_tests.sh` (or `build.sh --device`) acquires for you and writes `.build_logs/.sim-pool-session.env` so the next script can reuse the same UDID while that lease is alive. You must still **`sim-pool release`** when QA ends. A plain `build.sh` with no `DEVICE_ID` acquires nothing.
 
 **Do not** commit `DEVICE_ID` in project `.env` on shared Macs. **Do not** use `xcrun simctl boot` — use simslim.
 
@@ -410,9 +410,9 @@ ${CLAUDE_SKILL_DIR}/scripts/build.sh --rosetta
 
 `--rosetta` (and Podfile auto-detect of `EXCLUDED_ARCHS[sdk=iphonesimulator*]=arm64`) sets the destination to `arch=x86_64` while keeping **native** `xcodebuild`. Do not wrap xcodebuild in `arch -x86_64` — modern Xcode's CoreSimulator plugin is arm64-only and fails under Rosetta.
 
-### Script exits 65 with almost no terminal output
+### No terminal output while building
 
-**Expected in quiet mode** — xcodebuild output goes to the log file while the script runs. You should see the preflight block and `Build in progress` first; then wait until `✓` or `✗` appears. Read `.build_logs/build_*.log` (path printed by the script). Re-run with `--verbose` if you need live progress.
+**Expected in quiet mode** — xcodebuild output goes to the log file while the script runs. You should see the preflight block and `Build in progress` first; then wait until `✓` or `✗` appears. A failed `build.sh` run ends with the `✗ Build failed` block (error lines and **Next steps**) and exit code 1, not a bare xcodebuild exit code. Read `.build_logs/build_*.log` (path printed by the script). Re-run with `--verbose` if you need live progress.
 
 ### Agent stopped early / "Building …" then nothing
 
