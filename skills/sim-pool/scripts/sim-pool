@@ -145,6 +145,8 @@ def pid_alive(pid: int) -> bool:
         return False
     try:
         os.kill(pid, 0)
+    except PermissionError:
+        return True  # EPERM: the process exists, it is another user's (pid 1)
     except OSError:
         return False
     return True
@@ -171,7 +173,15 @@ def lease_corrupt(lease: dict[str, Any], ttl_seconds: int, now: datetime | None 
         return True
     if exp < acq:
         return True
-    if (exp - now).total_seconds() > ttl_seconds * 2:
+    # A lease made with a long --ttl stores it; judge it by its own ttl, not the default.
+    # A lease from before ttl_seconds was stored has none: its own horizon is expires_at - acquired_at.
+    try:
+        own_ttl = int(lease.get("ttl_seconds") or 0)
+    except (TypeError, ValueError):
+        own_ttl = 0
+    if not own_ttl:
+        own_ttl = max(int((exp - acq).total_seconds()), 0)
+    if (exp - now).total_seconds() > (own_ttl or ttl_seconds) * 2:
         return True
     return False
 
@@ -369,6 +379,13 @@ def gc(home: Path, config: dict[str, Any]) -> list[str]:
                 remove_lease(path)
                 dropped.append(f"{udid}:{reason}")
     prune_ephemeral_not_in_simctl(home, config, sim_info)
+    # A free ephemeral clone that is still booted holds ~9 GB of RAM for nothing (released leases used to leave it
+    # running for hours and made hq refuse builds): shut it down. Leased ones are never touched.
+    for entry in config.get("ephemeral_devices", []):
+        udid = entry.get("udid", "")
+        if udid and not lease_path(home, udid).is_file() and str((sim_info.get(udid) or {}).get("state", "")).lower() == "booted":
+            subprocess.run(["xcrun", "simctl", "shutdown", udid], capture_output=True, text=True)
+            dropped.append(f"{udid}:free_booted_shutdown")
     return dropped
 
 
@@ -507,20 +524,23 @@ def parse_clone_udid(output: str) -> str | None:
 def add_ephemeral_device(
     home: Path, config: dict[str, Any], udid: str, name: str, source_udid: str, full: bool = False
 ) -> None:
-    devices = list(config.get("ephemeral_devices", []))
-    if any(e.get("udid") == udid for e in devices):
-        return
-    devices.append(
-        {
-            "udid": udid,
-            "name": name,
-            "clone_source": source_udid,
-            "created_at": now_iso(),
-            "full": full,
-        }
-    )
-    config["ephemeral_devices"] = devices
-    save_config(home, config)
+    # Takes the pool lock itself (callers must not hold it) and re-reads from disk: `config`
+    # was loaded before a minutes-long clone, so saving it would drop other sessions' clones.
+    with pool_lock(home):
+        fresh = load_config(home)
+        devices = fresh["ephemeral_devices"]
+        if not any(e.get("udid") == udid for e in devices):
+            devices.append(
+                {
+                    "udid": udid,
+                    "name": name,
+                    "clone_source": source_udid,
+                    "created_at": now_iso(),
+                    "full": full,
+                }
+            )
+            save_config(home, fresh)
+        config["ephemeral_devices"] = devices
 
 
 def remove_ephemeral_device(home: Path, config: dict[str, Any], udid: str) -> None:
@@ -662,6 +682,7 @@ def grant_lease(
         "purpose": args.purpose or "qa",
         "acquired_at": acquired_at,
         "expires_at": expires_iso,
+        "ttl_seconds": ttl,
         "ephemeral": ephemeral,
         "full": full,
     }
@@ -1125,6 +1146,7 @@ def cmd_acquire_android(args: argparse.Namespace, home: Path) -> int:
                     "purpose": args.purpose or "qa",
                     "acquired_at": now_iso(),
                     "expires_at": expires_iso,
+                    "ttl_seconds": ttl + boot_timeout,
                     "ephemeral": True,
                     "full": False,
                 }
@@ -1172,6 +1194,7 @@ def cmd_acquire_android(args: argparse.Namespace, home: Path) -> int:
         path = lease_path(home, serial)
         if read_lease(path):
             lease["expires_at"] = expires_iso
+            lease["ttl_seconds"] = ttl
             write_lease(path, lease)
     print(f"LEASE_ID={lease['lease_id']}")
     print(f"UDID={serial}")
@@ -1186,8 +1209,9 @@ def cmd_acquire_android(args: argparse.Namespace, home: Path) -> int:
 
 
 def cmd_status(home: Path) -> int:
-    config = load_config(home)
-    gc(home, config)
+    with pool_lock(home):
+        config = load_config(home)
+        gc(home, config)
     devices = leasable_udids(config)
     sim_info = simctl_devices()
     now = datetime.now(timezone.utc)
@@ -1296,6 +1320,7 @@ def cmd_renew(args: argparse.Namespace, home: Path) -> int:
             timezone.utc,
         ).replace(microsecond=0).isoformat()
         lease["expires_at"] = expires_iso
+        lease["ttl_seconds"] = ttl
         write_lease(path, lease)
         print(f"LEASE_ID={lease['lease_id']}")
         print(f"EXPIRES_AT={expires_iso}")
@@ -1336,23 +1361,23 @@ def cmd_force_release(args: argparse.Namespace, home: Path) -> int:
 
 
 def cmd_register(args: argparse.Namespace, home: Path) -> int:
-    ensure_layout(home)
-    config = load_config(home)
-    devices = list(config.get("devices", []))
-    if args.udid not in devices:
-        devices.append(args.udid)
-    config["devices"] = devices
-    save_config(home, config)
+    with pool_lock(home):
+        config = load_config(home)
+        devices = list(config.get("devices", []))
+        if args.udid not in devices:
+            devices.append(args.udid)
+        config["devices"] = devices
+        save_config(home, config)
     print(f"REGISTERED {args.udid}")
     return EXIT_OK
 
 
 def cmd_unregister(args: argparse.Namespace, home: Path) -> int:
-    config = load_config(home)
-    devices = [d for d in config.get("devices", []) if d != args.udid]
-    config["devices"] = devices
-    save_config(home, config)
-    remove_lease(lease_path(home, args.udid))
+    with pool_lock(home):
+        config = load_config(home)
+        config["devices"] = [d for d in config.get("devices", []) if d != args.udid]
+        save_config(home, config)
+        remove_lease(lease_path(home, args.udid))
     print(f"UNREGISTERED {args.udid}")
     return EXIT_OK
 
@@ -1425,13 +1450,13 @@ def cmd_doctor(home: Path) -> int:
 
 
 def cmd_init_android(home: Path, force: bool) -> int:
-    ensure_layout(home)
-    config = load_config(home)
-    android = dict(config.get("android") or {})
-    if force or not android.get("avds"):
-        android["avds"] = discover_avds()
-    config["android"] = android
-    save_config(home, config)
+    with pool_lock(home):
+        config = load_config(home)
+        android = dict(config.get("android") or {})
+        if force or not android.get("avds"):
+            android["avds"] = discover_avds()
+        config["android"] = android
+        save_config(home, config)
     print(f"INIT_ANDROID pool_home={home} avds={len(android['avds'])}")
     for avd in android["avds"]:
         print(f"  {avd}")

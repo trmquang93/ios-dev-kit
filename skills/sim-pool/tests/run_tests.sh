@@ -161,6 +161,62 @@ PY
     teardown_pool
 }
 
+test_long_ttl_lease_not_corrupt() {
+    # Why: a lease made with --ttl above 2x the default (900s) was dropped as "corrupt" on the next gc,
+    # so the holder lost its simulator. Judge a lease by its own ttl (stored, or acquired->expires for old leases).
+    setup_pool
+    local out
+    out=$(python3 - "$SIM_POOL" <<'PY'
+import importlib.machinery, importlib.util, sys
+from datetime import datetime, timezone, timedelta
+loader = importlib.machinery.SourceFileLoader("sim_pool", sys.argv[1])
+spec = importlib.util.spec_from_loader("sim_pool", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+now = datetime.now(timezone.utc)
+iso = lambda d: d.replace(microsecond=0).isoformat()
+def lease(ttl, stored):
+    l = {"acquired_at": iso(now), "expires_at": iso(now + timedelta(seconds=ttl))}
+    if stored:
+        l["ttl_seconds"] = ttl
+    return l
+res = [
+    mod.lease_corrupt(lease(7200, True), 900, now),    # new lease, long ttl: fine
+    mod.lease_corrupt(lease(7200, False), 900, now),   # old lease, long ttl, no ttl_seconds: fine
+    mod.lease_corrupt(lease(900, True), 900, now),     # normal: fine
+    mod.lease_corrupt({"acquired_at": iso(now), "expires_at": iso(now + timedelta(seconds=9000)), "ttl_seconds": 900}, 900, now),  # expiry far beyond its own ttl: corrupt
+    mod.lease_corrupt({"acquired_at": iso(now - timedelta(seconds=1000)), "expires_at": iso(now - timedelta(seconds=100)), "ttl_seconds": 900}, 900, now),  # merely expired: not corrupt
+]
+print(",".join(str(x) for x in res))
+PY
+)
+    if [ "$out" = "False,False,False,True,False" ]; then
+        pass "long --ttl lease is not corrupt (stored ttl and legacy lease)"
+    else
+        fail "long --ttl lease judged wrong (got=$out)"
+    fi
+    teardown_pool
+}
+
+test_pid_alive_counts_other_users_process() {
+    # Why: os.kill(1, 0) raises EPERM for a process of another user; that is alive, not dead (a lease held by pid 1 was dropped as dead_pid).
+    local out
+    out=$(python3 - "$SIM_POOL" <<'PY'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("sim_pool", sys.argv[1])
+spec = importlib.util.spec_from_loader("sim_pool", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+print(mod.pid_alive(1), mod.pid_alive(0), mod.pid_alive(99999999))
+PY
+)
+    if [ "$out" = "True False False" ]; then
+        pass "pid_alive: another user's process is alive, pid 0 and a missing pid are not"
+    else
+        fail "pid_alive judged wrong (got=$out)"
+    fi
+}
+
 test_parallel_acquire() {
     setup_pool
     SIM_POOL_TEST_HOLDER_PID=$$ python3 - "$AGENT_SIM_POOL_HOME" "$SIM_POOL" <<'PY'
@@ -415,6 +471,33 @@ PY
     teardown_pool
 }
 
+test_concurrent_clones_all_registered() {
+    # Why: every acquirer loads config before its minutes-long clone; saving that stale copy
+    # dropped other sessions' clones from the registry, leaving them orphaned on disk.
+    setup_pool
+    local out
+    out=$(python3 - "$SIM_POOL" <<'PY'
+import importlib.machinery, importlib.util, os, sys
+from pathlib import Path
+loader = importlib.machinery.SourceFileLoader("sim_pool", sys.argv[1])
+spec = importlib.util.spec_from_loader("sim_pool", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+home = Path(os.environ["AGENT_SIM_POOL_HOME"])
+first, second = mod.load_config(home), mod.load_config(home)
+mod.add_ephemeral_device(home, first, "CLONE-1", "one", "src")
+mod.add_ephemeral_device(home, second, "CLONE-2", "two", "src")
+print(",".join(sorted(e["udid"] for e in mod.load_config(home)["ephemeral_devices"])))
+PY
+)
+    if [ "$out" = "CLONE-1,CLONE-2" ]; then
+        pass "clones added by concurrent acquirers are all registered"
+    else
+        fail "concurrent clone registry lost an entry (got=$out)"
+    fi
+    teardown_pool
+}
+
 test_clone_source_prefers_smallest_template() {
     # Why: clones copy the whole template, so a booted 2 GB template makes every clone 2 GB.
     local out
@@ -441,6 +524,7 @@ PY
 }
 
 test_acquire_and_release
+test_concurrent_clones_all_registered
 test_clone_enables_photos
 test_clone_source_prefers_smallest_template
 test_full_clone_not_slimmed
@@ -449,6 +533,8 @@ test_live_clone_survives_gc
 test_busy_timeout
 test_dead_pid_gc
 test_ttl_reclaim
+test_long_ttl_lease_not_corrupt
+test_pid_alive_counts_other_users_process
 test_parallel_acquire
 test_no_create_in_script
 test_ephemeral_when_busy
