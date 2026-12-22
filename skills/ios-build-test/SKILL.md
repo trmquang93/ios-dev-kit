@@ -373,6 +373,8 @@ The test script also detects xctest process crashes (`=== TEST PROCESS CRASHED =
 11. Request `all` sandbox permissions for Xcode tool invocations.
 12. **Do not** background the command just because output pauses after the preflight block — xcodebuild is still running in quiet mode.
 13. If the user reports "Xcode finished in a minute but your terminal hung", assume a piped command — kill it and re-run without a pipe.
+14. While working, test only the part you changed (`run_tests.sh single <target>`); run the full suite once, before the PR.
+15. **Host queue:** on a Mac with `hq` both scripts queue themselves (`hq run --kind xcode`): at most 2 heavy builds run at once, so a start may wait and then prints one `hq: JOB #n queued pos …` line. Nothing to do; the simulator lease and the clocks start when the job starts. `IOS_BUILD_TEST_NO_HQ=1` skips the queue; without `hq` or hostd (Dev1, CI) the scripts run directly as before. Tests: `IOS_BUILD_TEST_QUEUE_WAIT` (default 3h) and `IOS_BUILD_TEST_TIMEOUT` (run time, default 2h).
 
 ---
 

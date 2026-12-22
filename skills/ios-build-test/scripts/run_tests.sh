@@ -1,4 +1,13 @@
 #!/usr/bin/env bash
+
+# Heavy: go through the hq queue when this Mac has one (no-op elsewhere; see hq_queue.sh).
+_IBT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$_IBT_DIR/hq_queue.sh" ]; then
+    # shellcheck source=hq_queue.sh
+    source "$_IBT_DIR/hq_queue.sh"
+    ibt_hq_queue xcode "$_IBT_DIR/run_tests.sh" "$@"
+fi
+
 # When stdout is piped (e.g. `run_tests.sh | tail -30`), default block buffering
 # hides all progress for minutes. Re-exec with line buffering when possible.
 if [ -z "${IOS_BUILD_TEST_LINEBUFFER:-}" ] && [ ! -t 1 ]; then

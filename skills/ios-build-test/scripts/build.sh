@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Heavy: go through the hq queue when this Mac has one (no-op elsewhere; see hq_queue.sh).
+_IBT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$_IBT_DIR/hq_queue.sh" ]; then
+    # shellcheck source=hq_queue.sh
+    source "$_IBT_DIR/hq_queue.sh"
+    ibt_hq_queue xcode "$_IBT_DIR/build.sh" "$@"
+fi
+
 ROSETTA=false
 ROSETTA_CLI=false
 DEVICE_MODE=false

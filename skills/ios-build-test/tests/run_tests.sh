@@ -7,6 +7,8 @@
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# A dev Mac may run hq: the cases below must not queue real jobs. The hq cases switch it back on with a stub hq.
+export IOS_BUILD_TEST_NO_HQ=1
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/ibt-tests.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/project/App.xcodeproj"
@@ -203,6 +205,77 @@ has "$BUILD_XCARGS" "ARCHS=" ; expect "build.sh --device: no arch override" "$([
 build 0 DEVICE_ID=STUB SIMSLIM_SKIP_BOOT=1 -- <<<"$OK_LOG"
 has "$BUILD_XCARGS" "-destination platform=iOS Simulator,id=STUB"; expect "build.sh with DEVICE_ID exported: concrete destination" "$?" "$BUILD_XCARGS"
 expect "build.sh with DEVICE_ID exported: no new lease" "$([ -z "$BUILD_CALLS" ] && echo 0 || echo 1)" "$BUILD_CALLS"
+
+# hq queue: on a Mac with hq the scripts re-run themselves through `hq run`; everywhere else they run directly.
+mkdir -p "$WORK/hqbin" "$WORK/hqhome"
+cat >"$WORK/hqbin/hq" <<'STUB'
+#!/usr/bin/env bash
+# stands in for hq: records the call, then runs the command like hostd does (HQ_JOB set) and returns its exit code
+echo "hq $*" >>"$STUB_HQ_CALLS"
+[ "$1" = run ] || exit 78
+while [ "$1" != "--" ]; do shift; done
+shift
+HQ_JOB=1 exec "$@"
+STUB
+chmod +x "$WORK/hqbin/hq"
+python3 -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$WORK/hqhome/hostd.sock"
+HQ_ON=(IOS_BUILD_TEST_NO_HQ=0 HQ_BIN="$WORK/hqbin/hq" HQ_HOME="$WORK/hqhome" STUB_HQ_CALLS="$WORK/hq.log")
+hq_calls() { cat "$WORK/hq.log" 2>/dev/null; }
+
+: >"$WORK/hq.log"
+build 0 "${HQ_ON[@]}" -- <<<"$OK_LOG"
+expect "hq: a passing build through the queue exits 0" "$BUILD_STATUS" "$BUILD_OUT"
+has "$(hq_calls)" "hq run --kind xcode --agent project --wait 3h --timeout 2h -- bash $ROOT/scripts/build.sh --scheme App"; expect "hq: build.sh goes through hq run as an xcode job, with its own arguments" "$?" "$(hq_calls)"
+has "$BUILD_OUT" "Build succeeded"; expect "hq: the build ran inside the job and printed its result" "$?" "$BUILD_OUT"
+[ "$(hq_calls | wc -l | tr -d ' ')" = 1 ]; expect "hq: queued exactly once, no nested queueing" "$?" "$(hq_calls)"
+
+: >"$WORK/hq.log"
+build 65 "${HQ_ON[@]}" -- <<<"$ERR_LOG"
+expect "hq: a failing build through the queue exits 1" "$([ "$BUILD_STATUS" = 1 ] && echo 0 || echo 1)" "$BUILD_OUT"
+has "$BUILD_OUT" "/p/A.swift:3:5: error: cannot find x in scope"; expect "hq: the error summary still reaches the caller" "$?" "$BUILD_OUT"
+
+: >"$WORK/hq.log"
+build 0 "${HQ_ON[@]}" HQ_JOB=77 -- <<<"$OK_LOG"
+expect "hq: inside a job (HQ_JOB set) it runs directly" "$BUILD_STATUS" "$BUILD_OUT"
+[ -z "$(hq_calls)" ]; expect "hq: inside a job it never calls hq again" "$?" "$(hq_calls)"
+
+: >"$WORK/hq.log"
+build 0 "${HQ_ON[@]}" HQ_HOME="$WORK/no-hostd" -- <<<"$OK_LOG"
+expect "hq: hostd down (no socket) runs directly and passes" "$BUILD_STATUS" "$BUILD_OUT"
+[ -z "$(hq_calls)" ]; expect "hq: hostd down never calls hq" "$?" "$(hq_calls)"
+! has "$BUILD_OUT" "hq:"; expect "hq: hostd down prints nothing about hq (Dev1 and CI have none)" "$?" "$BUILD_OUT"
+
+: >"$WORK/hq.log"
+build 0 "${HQ_ON[@]}" HQ_BIN="$WORK/missing/hq" PATH="$WORK/bin:/usr/bin:/bin" -- <<<"$OK_LOG"
+expect "hq: no hq binary runs directly and passes" "$BUILD_STATUS" "$BUILD_OUT"
+[ -z "$(hq_calls)" ]; expect "hq: no hq binary, nothing queued" "$?" "$(hq_calls)"
+
+: >"$WORK/hq.log"
+build 0 "${HQ_ON[@]}" IOS_BUILD_TEST_NO_HQ=1 -- <<<"$OK_LOG"
+[ -z "$(hq_calls)" ]; expect "hq: IOS_BUILD_TEST_NO_HQ=1 opts out" "$?" "$(hq_calls)"
+
+: >"$WORK/hq.log"
+out=$(cd "$WORK/project" && env PATH="$WORK/bin:$PATH" STUB_LOG="$WORK/case.log" STUB_EXIT=0 DEVICE_ID=STUB SIMSLIM_SKIP_BOOT=1 \
+    AGENT_SIM_POOL_HOME="$WORK/pool" "${HQ_ON[@]}" "$ROOT/scripts/run_tests.sh" --scheme App unit </dev/null 2>&1)
+status=$?
+has "$(hq_calls)" "hq run --kind xcode --agent project --wait 3h --timeout 2h -- bash $ROOT/scripts/run_tests.sh --scheme App unit"; expect "hq: run_tests.sh goes through hq run as an xcode job" "$?" "$(hq_calls)"
+[ "$(hq_calls | wc -l | tr -d ' ')" = 1 ]; expect "hq: run_tests.sh queued exactly once (also after its stdbuf re-exec)" "$?" "$(hq_calls)"
+
+# hostd died after the socket check: `hq run` runs the command directly, WITHOUT HQ_JOB. The script must not queue itself again (it did: endless loop).
+mkdir -p "$WORK/hqdown"
+cat >"$WORK/hqdown/hq" <<'STUB'
+#!/usr/bin/env bash
+echo "hq $*" >>"$STUB_HQ_CALLS"
+[ "$(wc -l <"$STUB_HQ_CALLS")" -le 3 ] || { echo "hq stub: called again and again" >&2; exit 99; }
+while [ "$1" != "--" ]; do shift; done
+shift
+exec "$@"
+STUB
+chmod +x "$WORK/hqdown/hq"
+: >"$WORK/hq.log"
+build 0 IOS_BUILD_TEST_NO_HQ=0 HQ_BIN="$WORK/hqdown/hq" HQ_HOME="$WORK/hqhome" STUB_HQ_CALLS="$WORK/hq.log" -- <<<"$OK_LOG"
+expect "hq: hq run falling back to a direct run still builds and passes" "$BUILD_STATUS" "$BUILD_OUT"
+[ "$(hq_calls | wc -l | tr -d ' ')" = 1 ]; expect "hq: a direct fallback does not queue itself again" "$?" "$(hq_calls)"
 
 echo
 if [ "$failures" -eq 0 ]; then echo "All gate tests passed"; else echo "$failures gate test(s) failed"; fi
