@@ -6,6 +6,9 @@ SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 SIM_POOL="$SKILL_DIR/scripts/sim-pool"
 
 export AGENT_SIM_POOL_HOME
+# acquire starts an idle watcher by itself; tests that are not about it must not leave one behind.
+export SIM_POOL_NO_WATCH=1
+export SIM_POOL_IGNORE_UNADDRESSED=1
 TESTS_PASSED=0
 TESTS_FAILED=0
 
@@ -523,6 +526,360 @@ PY
     fi
 }
 
+
+# --- idle power (iOS): pause, resume, auto pause / shutdown / wake. A "simulator" is a fake launchd_sim process. ---
+
+wait_for() { local n=$(( $2 * 10 )); for _ in $(seq 1 "$n"); do eval "$1" && return 0; sleep 0.1; done; return 1; }
+IDLE_UDID="AAAA1111-1111-1111-1111-111111111111"
+
+# setup_idle_pool [pause_after] [shutdown_after]: fake simslim and xcrun on PATH, a fake booted simulator, a fast watcher config.
+setup_idle_pool() {
+    set +e  # these tests judge exit codes themselves
+    setup_pool
+    IDLE_BIN="$(mktemp -d)"; FAKE_SIM_DIR="$(mktemp -d)"; IDLE_OLD_PATH="$PATH"
+    export FAKE_SIM_DIR
+    cp "$SCRIPT_DIR/fakes/fake-simslim" "$IDLE_BIN/simslim"; cp "$SCRIPT_DIR/fakes/fake-xcrun" "$IDLE_BIN/xcrun"
+    export PATH="$IDLE_BIN:$PATH"
+    echo "$IDLE_UDID" > "$FAKE_SIM_DIR/known"
+    python3 - "$AGENT_SIM_POOL_HOME" "${1:-600}" "${2:-0}" ${IDLE_TWO:+two} <<'PY'
+import json, sys
+from pathlib import Path
+h = Path(sys.argv[1]); c = json.loads((h / "config.json").read_text())
+c["devices"] = ["AAAA1111-1111-1111-1111-111111111111"] + (["BBBB2222-2222-2222-2222-222222222222"] if len(sys.argv) > 4 else [])
+c["idle"] = {"pause_after_seconds": int(sys.argv[2]), "shutdown_after_seconds": int(sys.argv[3]), "poll_seconds": 0.3, "wake_poll_seconds": 0.2}
+(h / "config.json").write_text(json.dumps(c))
+PY
+    "$IDLE_BIN/simslim" boot "$IDLE_UDID"
+}
+start_watcher() { "$SIM_POOL" watch > "$AGENT_SIM_POOL_HOME/watch.out" 2>&1 & WATCH_PID=$!; wait_for '[ -s "$AGENT_SIM_POOL_HOME/watch.pid" ]' 5; }
+stop_watcher() { if [ -n "${WATCH_PID:-}" ]; then kill "$WATCH_PID" 2>/dev/null; wait "$WATCH_PID" 2>/dev/null; WATCH_PID=; fi; return 0; }
+teardown_idle_pool() {
+    stop_watcher
+    "$IDLE_BIN/simslim" shutdown "$IDLE_UDID" 2>/dev/null
+    export PATH="$IDLE_OLD_PATH"
+    rm -rf "$IDLE_BIN" "$FAKE_SIM_DIR"
+    teardown_pool
+}
+sim_pid() { cat "$FAKE_SIM_DIR/$IDLE_UDID.pid" 2>/dev/null; }
+# frozen: the fake launchd_sim and its child are both stopped (state T), as the real process tree would be.
+sim_frozen() {
+    local pid; pid=$(sim_pid); [ -n "$pid" ] || return 1
+    [[ "$(ps -o stat= -p "$pid" 2>/dev/null)" == T* ]] || return 1
+    local child; for child in $(pgrep -P "$pid"); do [[ "$(ps -o stat= -p "$child")" == T* ]] || return 1; done
+    return 0
+}
+sim_running() { local pid; pid=$(sim_pid); [ -n "$pid" ] && [[ "$(ps -o stat= -p "$pid" 2>/dev/null)" != T* ]] && kill -0 "$pid" 2>/dev/null; }
+use_cmd() { bash -c "sleep $2; true" "platform=iOS Simulator,id=$1" & USE_PID=$!; }
+iosfield() { echo "$1" | grep "^$2=" | head -1 | cut -d= -f2-; }
+ios_acquire() { "$SIM_POOL" acquire --holder-pid $$ --owner "$1" --session "$1" --timeout 5 "${@:2}"; }
+
+test_classify_use() {
+    # Why: the watcher freezes a device only when no command uses it, so what counts as "a command uses it" must be exact.
+    local out
+    out=$(python3 - "$SIM_POOL" <<'PY'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("sim_pool", sys.argv[1])
+spec = importlib.util.spec_from_loader("sim_pool", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+U = "AAAA1111-1111-1111-1111-111111111111"
+ids = [U, "emulator-5554"]
+sessions = {"qa-demo-1": U}
+def c(cmd): 
+    n, w = mod.classify_use(cmd, ids, sessions)
+    return (sorted(n), sorted(w))
+cases = [
+    ("xcodebuild test -destination platform=iOS Simulator,id=" + U, ([U], [])),
+    ("xcrun simctl io " + U + " screenshot /tmp/a.png", ([U], [])),
+    ("node /x/agent-device/bin.js snapshot --session qa-demo-1", ([U], [])),
+    ("/usr/bin/adb -s emulator-5554 shell input tap 1 1", (["emulator-5554"], [])),
+    ("/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python /x/skills/sim-pool/scripts/sim-pool resume --udid " + U, ([], [])),
+    ("adb -s emulator-5554 emu avd resume", ([], [])),
+    ("adb -s emulator-5554 emu avd pause", ([], [])),
+    ("xcrun simctl io booted screenshot /tmp/a.png", ([], ["ios"])),
+    ("node /opt/homebrew/bin/npx -y agent-device@0.22.7 snapshot -i --session unknown-sess", ([], ["android", "ios"])),
+    ("node /opt/homebrew/bin/npx -y agent-device@0.22.7 snapshot -i --session unknown-sess --platform ios --udid 69F2B01E-D402-4C10-8E7A-000000000000", ([], [])),
+    ("adb shell input tap 1 1", ([], ["android"])),
+    ("adb -s emulator-9999 shell input tap 1 1", ([], [])),
+    ("adb devices", ([], [])),
+    ("sh ./gradlew connectedDebugAndroidTest", ([], ["android"])),
+    ("/Applications/Xcode.app/usr/bin/xcodebuild test-without-building -only-testing AgentDeviceRunnerUITests/RunnerTests/testCommand -destination platform=iOS Simulator,id=" + U, ([], [])),
+    ("launchd_sim /Users/q/Library/Developer/CoreSimulator/Devices/" + U + "/data/var/run/launchd_bootstrap.plist", ([], [])),
+    ("/usr/bin/python3 /x/skills/sim-pool/scripts/sim-pool release --udid " + U, ([], [])),
+    ("/bin/sh -c p=$1 sim-pool-guard /h/watch.pid /h/paused/" + U + ".json kill -CONT 1", ([], [])),
+    ("node /x/agent-device/dist/daemon.js", ([], [])),
+    ("/Users/q/.agent-device/snapshot-source/94940f/snapshot-bridge serve /tmp/agent-device-ax-1/snapshot.sock --idle-timeout 60", ([], [])),
+    ("node /Users/q/.npm/_npx/0aec/node_modules/.bin/agent-device snapshot -i", ([], ["android", "ios"])),
+    ("node /Users/q/.npm/_npx/0aec/node_modules/.bin/agent-device snapshot -i --session someone-else", ([], ["android", "ios"])),
+    ("node /Users/q/.npm/_npx/0aec/node_modules/.bin/agent-device snapshot -i --session someone-else --platform android", ([], ["android"])),
+    ("node /Users/q/.npm/_npx/0aec/node_modules/.bin/agent-device snapshot -i --udid 11111111-2222-3333-4444-555555555555 --session x1", ([], [])),
+    ("node /Users/q/.npm/_npx/0aec/node_modules/.bin/agent-device devices", ([], [])),
+    ("xcodebuild -list -project ./A.xcodeproj", ([], [])),
+]
+bad = [(cmd, c(cmd), want) for cmd, want in cases if c(cmd) != tuple(map(list, want))]
+print("ok" if not bad else bad)
+PY
+) || out="python error: $out"
+    if [ "$out" = ok ]; then pass "classify_use: only commands that name or address a leased device count as use"; else fail "classify_use wrong: $out"; fi
+}
+
+test_agent_device_claim_maps_session() {
+    # Why: an agent-device session need not carry the lease's session name; its claim file says which device it drives.
+    local dir out; dir="$(mktemp -d)"; mkdir -p "$dir/device-claims"
+    printf '{"device":{"id":"%s"},"session":"proof-ios"}\n' "$IDLE_UDID" > "$dir/device-claims/a.json"
+    out=$(SIM_POOL_AGENT_DEVICE_DIR="$dir" python3 - "$SIM_POOL" <<'PY'
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("sim_pool", sys.argv[1])
+spec = importlib.util.spec_from_loader("sim_pool", loader)
+mod = importlib.util.module_from_spec(spec)
+loader.exec_module(mod)
+U = "AAAA1111-1111-1111-1111-111111111111"
+s = mod.agent_device_sessions([U])
+print(s, mod.classify_use("node /x/node_modules/.bin/agent-device snapshot --session proof-ios", [U], s))
+PY
+)
+    rm -rf "$dir"
+    if [ "$out" = "{'proof-ios': 'AAAA1111-1111-1111-1111-111111111111'} ({'AAAA1111-1111-1111-1111-111111111111'}, set())" ]; then
+        pass "an agent-device session maps to its leased device through the claim file"
+    else
+        fail "claim mapping wrong: $out"
+    fi
+}
+
+test_pause_resume_ios() {
+    setup_idle_pool; start_watcher
+    local out lease c1 c2
+    out=$(ios_acquire pi1 2>&1); lease=$(iosfield "$out" LEASE_ID)
+    "$SIM_POOL" pause --udid "$IDLE_UDID" > "$FAKE_SIM_DIR/p1" 2>&1; c1=$?
+    "$SIM_POOL" pause --lease "$lease" > "$FAKE_SIM_DIR/p2" 2>&1; c2=$?
+    if [ $c1 -eq 0 ] && [ $c2 -eq 0 ] && sim_frozen && "$SIM_POOL" status | grep -q "power=paused"; then
+        pass "iOS pause twice: exit 0, the launchd_sim tree is stopped, status shows power=paused"
+    else
+        fail "iOS pause wrong ($c1 $c2 $(cat "$FAKE_SIM_DIR/p1" "$FAKE_SIM_DIR/p2"))"
+    fi
+    "$SIM_POOL" resume --udid "$IDLE_UDID" > "$FAKE_SIM_DIR/r1" 2>&1; c1=$?
+    "$SIM_POOL" resume --udid "$IDLE_UDID" > "$FAKE_SIM_DIR/r2" 2>&1; c2=$?
+    if [ $c1 -eq 0 ] && [ $c2 -eq 0 ] && sim_running && ! sim_frozen && grep -q RESUMED "$FAKE_SIM_DIR/r1" && grep -q RUNNING "$FAKE_SIM_DIR/r2"; then
+        pass "iOS resume twice: first continues the tree, second is a no-op"
+    else
+        fail "iOS resume wrong ($(cat "$FAKE_SIM_DIR/r1" "$FAKE_SIM_DIR/r2"))"
+    fi
+    "$SIM_POOL" release --lease "$lease" >/dev/null 2>&1
+    teardown_idle_pool
+}
+
+test_release_gc_resume_paused_ios() {
+    setup_idle_pool; start_watcher
+    local out lease holder
+    out=$(ios_acquire rg1 2>&1); lease=$(iosfield "$out" LEASE_ID)
+    "$SIM_POOL" pause --udid "$IDLE_UDID" >/dev/null 2>&1
+    sim_frozen || { fail "release test: not frozen"; teardown_idle_pool; return; }
+    "$SIM_POOL" release --lease "$lease" >/dev/null 2>&1
+    if sim_running && ! sim_frozen && [ ! -f "$AGENT_SIM_POOL_HOME/paused/$IDLE_UDID.json" ]; then
+        pass "release resumes a paused simulator (no stopped process tree is left behind)"
+    else
+        fail "release left the simulator frozen"
+    fi
+    sleep 0.2 & holder=$!
+    "$SIM_POOL" acquire --holder-pid "$holder" --owner gc1 --session gc1 >/dev/null 2>&1
+    "$SIM_POOL" pause --udid "$IDLE_UDID" >/dev/null 2>&1
+    sim_frozen || { fail "gc test: not frozen"; teardown_idle_pool; return; }
+    wait "$holder" 2>/dev/null
+    "$SIM_POOL" gc >/dev/null 2>&1
+    if sim_running && ! sim_frozen && [ ! -f "$AGENT_SIM_POOL_HOME/paused/$IDLE_UDID.json" ]; then
+        pass "gc of a dead holder resumes a paused simulator"
+    else
+        fail "gc left the simulator frozen"
+    fi
+    # TTL expiry: an expired lease on a frozen simulator.
+    ios_acquire ttl1 >/dev/null 2>&1
+    "$SIM_POOL" pause --udid "$IDLE_UDID" >/dev/null 2>&1
+    python3 - "$AGENT_SIM_POOL_HOME/leases/$IDLE_UDID.json" <<'PY'
+import json, sys
+from datetime import datetime, timedelta, timezone
+p = sys.argv[1]; l = json.load(open(p))
+past = (datetime.now(timezone.utc) - timedelta(seconds=30)).replace(microsecond=0).isoformat()
+l["expires_at"] = past
+json.dump(l, open(p, "w"))
+PY
+    "$SIM_POOL" gc >/dev/null 2>&1
+    if sim_running && ! sim_frozen; then pass "TTL expiry resumes a paused simulator"; else fail "TTL expiry left the simulator frozen"; fi
+    teardown_idle_pool
+}
+
+test_ios_watcher_crash_recovers() {
+    setup_idle_pool; start_watcher
+    ios_acquire cr1 >/dev/null 2>&1
+    "$SIM_POOL" pause --udid "$IDLE_UDID" >/dev/null 2>&1
+    sim_frozen || { fail "crash test: not frozen"; teardown_idle_pool; return; }
+    kill -9 "$WATCH_PID"; wait "$WATCH_PID" 2>/dev/null; WATCH_PID=
+    if wait_for '! sim_frozen' 8 && sim_running; then
+        pass "iOS: watcher killed (SIGKILL) between pause and resume: the guardian continues the tree"
+    else
+        fail "simulator stayed frozen after the watcher was killed"
+    fi
+    teardown_idle_pool
+}
+
+test_ios_auto_pause_wake_and_no_idle() {
+    setup_idle_pool 2; start_watcher
+    ios_acquire ap1 >/dev/null 2>&1
+    wait_for 'sim_frozen' 10 || { fail "iOS auto pause: idle simulator not frozen"; teardown_idle_pool; return; }
+    pass "iOS auto pause: a simulator nobody used for pause_after_seconds is frozen"
+    use_cmd "$IDLE_UDID" 5
+    if wait_for '! sim_frozen' 3; then pass "iOS auto wake: an xcodebuild-style command naming the UDID continues the tree within 3 s"; else fail "iOS: command naming the UDID did not wake the simulator"; fi
+    sleep 3.5
+    if ! sim_frozen; then pass "iOS: never frozen while a command uses the simulator"; else fail "iOS: frozen while a command was running"; fi
+    wait "$USE_PID" 2>/dev/null
+    wait_for 'sim_frozen' 10 && pass "iOS: frozen again once the command ended" || fail "iOS: not frozen again"
+    # The agent-device XCTest runner names the UDID for the whole session: it must not count as use.
+    bash -c 'sleep 4; true' "xcodebuild test-without-building -only-testing AgentDeviceRunnerUITests/RunnerTests/testCommand -destination platform=iOS Simulator,id=$IDLE_UDID" & local runner=$!
+    sleep 2.5
+    if sim_frozen; then pass "iOS: the idle agent-device runner process does not keep a simulator awake"; else fail "iOS: runner process woke the simulator"; fi
+    wait "$runner" 2>/dev/null
+    teardown_idle_pool
+    setup_idle_pool 1 2; start_watcher
+    ios_acquire ni1 --no-idle >/dev/null 2>&1
+    sleep 4
+    if sim_running && ! sim_frozen; then pass "iOS --no-idle: never frozen, never shut down"; else fail "iOS --no-idle lease was frozen or shut down"; fi
+    teardown_idle_pool
+}
+
+test_ios_auto_shutdown_and_boot_on_use() {
+    setup_idle_pool 1 3; start_watcher
+    local out lease_file
+    out=$(ios_acquire sd1 2>&1); lease_file="$AGENT_SIM_POOL_HOME/leases/$IDLE_UDID.json"
+    if wait_for '[ ! -f "$FAKE_SIM_DIR/$IDLE_UDID.pid" ]' 12 && grep -q '"auto_off": true' "$lease_file"; then
+        grep -q "shutdown-while-stopped" "$FAKE_SIM_DIR/calls.log" && fail "iOS auto shutdown ran on a frozen tree (resume first)" || pass "iOS auto shutdown: idle past shutdown_after_seconds, the simulator is shut down (resumed first) and the lease kept"
+    else
+        fail "iOS auto shutdown did not happen (or dropped the lease)"; teardown_idle_pool; return
+    fi
+    use_cmd "$IDLE_UDID" 3
+    if wait_for 'sim_running' 8 && wait_for '! grep -q "auto_off.: true" "$lease_file"' 8; then
+        pass "iOS: a command naming the UDID boots the shut-down simulator again"
+    else
+        fail "iOS: shut-down simulator was not booted by a command naming it"
+    fi
+    wait "$USE_PID" 2>/dev/null
+    teardown_idle_pool
+    setup_idle_pool 1 2; start_watcher
+    ios_acquire ks1 --no-auto-shutdown >/dev/null 2>&1
+    sleep 4.5
+    if sim_frozen; then pass "iOS --no-auto-shutdown: paused, never shut down"; else fail "iOS --no-auto-shutdown lease was shut down or not paused"; fi
+    teardown_idle_pool
+}
+
+test_release_shuts_down_booted_clone() {
+    # Why: a released ephemeral clone used to stay booted (9 GB of RAM) until the next gc.
+    setup_idle_pool
+    python3 - "$AGENT_SIM_POOL_HOME" <<'PY'
+import json, sys
+from datetime import datetime, timezone
+from pathlib import Path
+h = Path(sys.argv[1]); c = json.loads((h / "config.json").read_text())
+u = "AAAA1111-1111-1111-1111-111111111111"
+c["devices"] = []
+c["ephemeral_devices"] = [{"udid": u, "name": "sim-pool-ephemeral-x", "clone_source": "t", "created_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat()}]
+c["ephemeral"] = {"enabled": False, "clones_only": True, "delete_on_release": False}
+(h / "config.json").write_text(json.dumps(c))
+PY
+    local out lease
+    out=$(ios_acquire rc1 2>&1); lease=$(iosfield "$out" LEASE_ID)
+    "$SIM_POOL" release --lease "$lease" >/dev/null 2>&1
+    if [ ! -f "$FAKE_SIM_DIR/$IDLE_UDID.pid" ]; then pass "release shuts down the booted ephemeral clone"; else fail "released clone is still booted"; fi
+    teardown_idle_pool
+}
+
+
+test_idle_clock_belongs_to_the_lease() {
+    # Why: the idle clock was keyed by UDID, so the next agent to lease a device inherited the previous lease's idle time
+    # and found its fresh simulator frozen (or shut down) at the first tick.
+    setup_idle_pool 2; start_watcher
+    local out lease
+    out=$(ios_acquire cl1 2>&1); lease=$(iosfield "$out" LEASE_ID)
+    wait_for 'sim_frozen' 10 || { fail "idle clock: first lease never frozen"; teardown_idle_pool; return; }
+    "$SIM_POOL" release --lease "$lease" >/dev/null 2>&1
+    ios_acquire cl2 >/dev/null 2>&1
+    sleep 1.2
+    if sim_running && ! sim_frozen; then pass "a new lease on a UDID starts its own idle clock (not frozen 1 s after acquire)"; else fail "new lease inherited the old idle time"; fi
+    teardown_idle_pool
+}
+
+test_command_for_one_device_leaves_the_other_alone() {
+    IDLE_TWO=1 setup_idle_pool 2; start_watcher
+    local other="BBBB2222-2222-2222-2222-222222222222"
+    echo "$other" >> "$FAKE_SIM_DIR/known"
+    "$IDLE_BIN/simslim" boot "$other"
+    ios_acquire d1 >/dev/null 2>&1; ios_acquire d2 >/dev/null 2>&1
+    local pa pb
+    pa=$(sim_pid); pb=$(cat "$FAKE_SIM_DIR/$other.pid")
+    wait_for '[[ "$(ps -o stat= -p "$pa")" == T* && "$(ps -o stat= -p "$pb")" == T* ]]' 12 || { fail "two devices: not both frozen"; teardown_idle_pool; return; }
+    use_cmd "$IDLE_UDID" 4
+    wait_for '[[ "$(ps -o stat= -p "$pa")" != T* ]]' 3 || { fail "command naming A did not wake A"; teardown_idle_pool; return; }
+    sleep 1.5
+    if [[ "$(ps -o stat= -p "$pb")" == T* ]]; then pass "a command naming one device wakes only that device"; else fail "a command naming A woke B"; fi
+    wait "$USE_PID" 2>/dev/null
+    "$IDLE_BIN/simslim" shutdown "$other"
+    teardown_idle_pool
+}
+
+test_unaddressed_command_wakes_frozen_but_never_boots_off() {
+    # Why: "adb shell" / "simctl ... booted" name no device, so they wake every frozen device of the platform; they must not
+    # boot every shut-down one (9 GB each).
+    unset SIM_POOL_IGNORE_UNADDRESSED
+    setup_idle_pool 1 5; start_watcher
+    local other="BBBB2222-2222-2222-2222-222222222222"
+    echo "$other" >> "$FAKE_SIM_DIR/known"
+    ios_acquire uone >/dev/null 2>&1
+    python3 - "$AGENT_SIM_POOL_HOME" <<'PY'
+import json, sys
+from pathlib import Path
+h = Path(sys.argv[1]); c = json.loads((h / "config.json").read_text())
+c["devices"].append("BBBB2222-2222-2222-2222-222222222222")
+(h / "config.json").write_text(json.dumps(c))
+PY
+    wait_for '[ ! -f "$FAKE_SIM_DIR/$IDLE_UDID.pid" ]' 14 || { fail "unaddressed test: A was not shut down"; teardown_idle_pool; return; }
+    "$IDLE_BIN/simslim" boot "$other"
+    ios_acquire utwo >/dev/null 2>&1
+    local pb; pb=$(cat "$FAKE_SIM_DIR/$other.pid")
+    wait_for '[[ "$(ps -o stat= -p "$pb")" == T* ]]' 10 || { fail "unaddressed test: B not frozen"; teardown_idle_pool; return; }
+    bash -c 'sleep 3; true' xcrun simctl io booted screenshot /tmp/x.png & local u=$!
+    wait_for '[[ "$(ps -o stat= -p "$pb")" != T* ]]' 3 && local woke=1 || local woke=0
+    sleep 1
+    wait "$u" 2>/dev/null
+    local boots; boots=$(grep -c "^boot $IDLE_UDID" "$FAKE_SIM_DIR/calls.log")
+    if [ "$woke" = 1 ] && [ "$boots" = 1 ]; then pass "an unaddressed simctl command wakes a frozen simulator and boots no shut-down one"; else fail "unaddressed wake wrong (woke=$woke boots of A=$boots)"; fi
+    "$IDLE_BIN/simslim" shutdown "$other"
+    export SIM_POOL_IGNORE_UNADDRESSED=1
+    teardown_idle_pool
+}
+
+test_force_release_unregister_renew_resume_paused() {
+    setup_idle_pool; start_watcher
+    local out lease
+    out=$(ios_acquire fr1 2>&1)
+    "$SIM_POOL" pause --udid "$IDLE_UDID" >/dev/null 2>&1; sim_frozen || { fail "force-release test: not frozen"; teardown_idle_pool; return; }
+    "$SIM_POOL" force-release --udid "$IDLE_UDID" --reason test >/dev/null 2>&1
+    if sim_running && ! sim_frozen; then pass "force-release resumes a paused simulator"; else fail "force-release left the simulator frozen"; fi
+    out=$(ios_acquire fr2 2>&1)
+    "$SIM_POOL" pause --udid "$IDLE_UDID" >/dev/null 2>&1; sim_frozen || { fail "unregister test: not frozen"; teardown_idle_pool; return; }
+    "$SIM_POOL" unregister --udid "$IDLE_UDID" >/dev/null 2>&1
+    if sim_running && ! sim_frozen; then pass "unregister resumes a paused simulator"; else fail "unregister left the simulator frozen"; fi
+    "$SIM_POOL" register --udid "$IDLE_UDID" >/dev/null 2>&1
+    out=$(ios_acquire fr3 2>&1); lease=$(iosfield "$out" LEASE_ID)
+    "$SIM_POOL" pause --udid "$IDLE_UDID" >/dev/null 2>&1; sim_frozen || { fail "renew test: not frozen"; teardown_idle_pool; return; }
+    python3 - "$AGENT_SIM_POOL_HOME/leases/$IDLE_UDID.json" <<'PY'
+import json, sys
+from datetime import datetime, timedelta, timezone
+p = sys.argv[1]; l = json.load(open(p))
+l["expires_at"] = (datetime.now(timezone.utc) - timedelta(seconds=30)).replace(microsecond=0).isoformat()
+json.dump(l, open(p, "w"))
+PY
+    "$SIM_POOL" renew --lease "$lease" >/dev/null 2>&1
+    if sim_running && ! sim_frozen && [ ! -f "$AGENT_SIM_POOL_HOME/leases/$IDLE_UDID.json" ]; then pass "renew of an expired lease drops it and resumes the frozen simulator"; else fail "renew of an expired lease left the simulator frozen"; fi
+    teardown_idle_pool
+}
+
 test_acquire_and_release
 test_concurrent_clones_all_registered
 test_clone_enables_photos
@@ -538,6 +895,18 @@ test_pid_alive_counts_other_users_process
 test_parallel_acquire
 test_no_create_in_script
 test_ephemeral_when_busy
+test_classify_use
+test_agent_device_claim_maps_session
+test_pause_resume_ios
+test_release_gc_resume_paused_ios
+test_ios_watcher_crash_recovers
+test_ios_auto_pause_wake_and_no_idle
+test_ios_auto_shutdown_and_boot_on_use
+test_release_shuts_down_booted_clone
+test_idle_clock_belongs_to_the_lease
+test_command_for_one_device_leaves_the_other_alone
+test_unaddressed_command_wakes_frozen_but_never_boots_off
+test_force_release_unregister_renew_resume_paused
 
 echo ""
 echo "Tests passed: $TESTS_PASSED"

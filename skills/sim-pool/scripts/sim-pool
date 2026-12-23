@@ -11,6 +11,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -386,6 +387,11 @@ def gc(home: Path, config: dict[str, Any]) -> list[str]:
         if udid and not lease_path(home, udid).is_file() and str((sim_info.get(udid) or {}).get("state", "")).lower() == "booted":
             subprocess.run(["xcrun", "simctl", "shutdown", udid], capture_output=True, text=True)
             dropped.append(f"{udid}:free_booted_shutdown")
+    # A frozen device needs a lease it belongs to and a live watcher that wakes it on use; without either, wake it.
+    watching = watcher_running(home)
+    for udid in paused_udids(home):
+        if (not watching or not lease_path(home, udid).is_file()) and resume_paused(home, udid) == "resumed":
+            dropped.append(f"{udid}:resumed_orphan")
     return dropped
 
 
@@ -560,6 +566,7 @@ def destroy_ephemeral_simulator(udid: str) -> None:
 
 
 def cleanup_ephemeral_lease(home: Path, config: dict[str, Any], lease: dict[str, Any]) -> None:
+    ensure_awake(home, lease)  # a frozen device cannot be shut down or deleted cleanly
     if is_android_lease(lease):
         cleanup_android_lease(lease)
         return
@@ -685,6 +692,9 @@ def grant_lease(
         "ttl_seconds": ttl,
         "ephemeral": ephemeral,
         "full": full,
+        "last_used_at": time.time(),
+        "no_idle": bool(getattr(args, "no_idle", False)),
+        "no_auto_shutdown": bool(getattr(args, "no_auto_shutdown", False)),
     }
     write_lease(lease_path(home, udid), lease)
     print(f"LEASE_ID={lease_id}")
@@ -758,6 +768,12 @@ ANDROID_DEFAULTS: dict[str, Any] = {
     "headless": True,
     "gpu": "swiftshader_indirect",
     "clone_on_busy": True,
+    # Frame rate and cores the emulator may burn: 15 Hz on 2 cores measured 0.34 core scrolling vs 1.10 at 60 Hz on 4.
+    # `acquire --motion` (animation or scroll-smoothness evidence) uses the motion_* pair.
+    "vsync_rate": 15,
+    "cores": 2,
+    "motion_vsync_rate": 60,
+    "motion_cores": 4,
 }
 CLONE_PREFIX = "simpool-"  # AVD clones the pool made: never listed as AVDs, deleted on release
 ANDROID_BOOT_GRACE = 30
@@ -877,8 +893,10 @@ def pick_android_port(home: Path, acfg: dict[str, Any], listed: set[str]) -> int
 
 def android_lease_gone(lease: dict[str, Any], serials: set[str] | None, now: datetime) -> bool:
     """The emulator left adb after its boot window (a crash, or someone killed it)."""
-    if serials is None or lease.get("udid") in serials:
-        return False
+    if serials is None or lease.get("udid") in serials or lease.get("auto_off") or lease.get("booting_since"):
+        return False  # an emulator the idle watcher shut down (or is booting again) is not gone
+    if is_paused(pool_home(), lease.get("udid", "")):
+        return False  # a frozen emulator may stop answering adb: that is not a vanished one
     try:
         booted_by = parse_iso(lease["acquired_at"]).timestamp() + int(lease.get("boot_timeout", 180)) + ANDROID_BOOT_GRACE
     except (KeyError, ValueError):
@@ -911,7 +929,10 @@ def stop_android_emulator(lease: dict[str, Any]) -> None:
     port = serial_port(serial)
     pid = int(lease.get("emulator_pid") or 0)
     if serial in (adb_serials() or set()):
-        adb_run(["-s", serial, "emu", "kill"])
+        # a serial can be taken over by an emulator the pool did not start (Android Studio): only kill our own
+        named = (adb_run(["-s", serial, "emu", "avd", "name"], timeout=10) or "").strip().splitlines()
+        if emulator_process_matches(pid, port) or (named and named[0].strip() == lease.get("avd")):
+            adb_run(["-s", serial, "emu", "kill"])
     if emulator_process_matches(pid, port):
         _wait_until(lambda: not pid_alive(pid), 10)
     for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -996,7 +1017,7 @@ def cleanup_android_lease(lease: dict[str, Any]) -> None:
         delete_avd_clone(lease.get("avd", ""))
 
 
-def start_android_emulator(home: Path, acfg: dict[str, Any], avd: str, port: int) -> subprocess.Popen:
+def start_android_emulator(home: Path, acfg: dict[str, Any], avd: str, port: int, vsync: int, cores: int) -> subprocess.Popen:
     cmd = [
         emulator_bin() or "emulator",
         "-avd", avd,
@@ -1006,6 +1027,8 @@ def start_android_emulator(home: Path, acfg: dict[str, Any], avd: str, port: int
         "-no-boot-anim",
         "-no-snapshot-save",
         "-gpu", str(acfg["gpu"]),
+        "-vsync-rate", str(vsync),
+        "-cores", str(cores),
     ]
     if acfg.get("headless", True):
         cmd.append("-no-window")
@@ -1089,6 +1112,9 @@ def cmd_acquire_android(args: argparse.Namespace, home: Path) -> int:
     owner = args.owner or f"agent-{os.getpid()}"
     if args.window:
         acfg["headless"] = False
+    motion = bool(getattr(args, "motion", False))
+    vsync = int(acfg["motion_vsync_rate"] if motion else acfg["vsync_rate"])
+    cores = int(acfg["motion_cores"] if motion else acfg["cores"])
 
     lease: dict[str, Any] | None = None
     proc: subprocess.Popen | None = None
@@ -1149,6 +1175,13 @@ def cmd_acquire_android(args: argparse.Namespace, home: Path) -> int:
                     "ttl_seconds": ttl + boot_timeout,
                     "ephemeral": True,
                     "full": False,
+                    "acquire_pending": True,  # the idle watcher leaves a lease alone until its emulator has booted
+                    "headless": bool(acfg.get("headless", True)),
+                    "motion": motion,
+                    "vsync_rate": vsync,
+                    "cores": cores,
+                    "no_idle": bool(getattr(args, "no_idle", False)),
+                    "no_auto_shutdown": bool(getattr(args, "no_auto_shutdown", False)),
                 }
                 # The lease exists before the clone and the boot, so no other acquire can pick this port or AVD.
                 write_lease(lease_path(home, serial), lease)
@@ -1165,7 +1198,7 @@ def cmd_acquire_android(args: argparse.Namespace, home: Path) -> int:
                 failure = f"AVD_CLONE_FAILED {lease['clone_of']}: {exc}"
         if not failure:
             try:
-                proc = start_android_emulator(home, acfg, lease["avd"], lease["port"])
+                proc = start_android_emulator(home, acfg, lease["avd"], lease["port"], vsync, cores)
             except OSError as exc:
                 failure = f"ANDROID_START_FAILED {exc}"
         if failure:
@@ -1195,6 +1228,8 @@ def cmd_acquire_android(args: argparse.Namespace, home: Path) -> int:
         if read_lease(path):
             lease["expires_at"] = expires_iso
             lease["ttl_seconds"] = ttl
+            lease.pop("acquire_pending", None)
+            lease["last_used_at"] = time.time()
             write_lease(path, lease)
     print(f"LEASE_ID={lease['lease_id']}")
     print(f"UDID={serial}")
@@ -1206,6 +1241,612 @@ def cmd_acquire_android(args: argparse.Namespace, home: Path) -> int:
     if lease.get("clone_of"):
         print(f"CLONE_OF={lease['clone_of']}")
     return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# Idle power: freeze (pause) and shut down leased devices nobody uses; wake them the moment a command names them.
+#
+# "In use" = a host process whose command line names the device (UDID / adb serial / agent-device session), or an
+# unaddressed device command (simctl ... booted, adb without -s, gradle connected*). A watcher process (sim-pool watch)
+# polls for those every half second while a device is paused or off, so a command that reaches a frozen device waits
+# about one poll before the device is resumed. A flag file under <home>/paused/ is the truth for "paused"; a guardian
+# shell resumes the device if the watcher dies, and gc resumes any flag that has no live watcher or no lease.
+# ---------------------------------------------------------------------------
+
+def default_idle() -> dict[str, Any]:
+    return {
+        "enabled": True,
+        "pause_after_seconds": 60,
+        "shutdown_after_seconds": 1800,
+        "poll_seconds": 3,
+        "wake_poll_seconds": 0.5,
+    }
+
+
+def idle_config(config: dict[str, Any]) -> dict[str, Any]:
+    merged = default_idle()
+    merged.update(config.get("idle") or {})
+    flag = os.environ.get("SIM_POOL_IDLE", "").strip().lower()
+    if flag in ("0", "false", "no", "off"):
+        merged["enabled"] = False
+    return merged
+
+
+def paused_dir(home: Path) -> Path:
+    return home / "paused"
+
+
+def paused_path(home: Path, udid: str) -> Path:
+    return paused_dir(home) / f"{udid.replace('/', '_')}.json"
+
+
+def read_paused(home: Path, udid: str) -> dict[str, Any] | None:
+    return read_lease(paused_path(home, udid))
+
+
+def is_paused(home: Path, udid: str) -> bool:
+    return paused_path(home, udid).is_file()
+
+
+def paused_udids(home: Path) -> list[str]:
+    if not paused_dir(home).is_dir():
+        return []
+    return [p.stem for p in sorted(paused_dir(home).glob("*.json"))]
+
+
+def all_leases(home: Path) -> list[tuple[Path, dict[str, Any]]]:
+    out: list[tuple[Path, dict[str, Any]]] = []
+    for path in sorted((home / "leases").glob("*.json")):
+        lease = read_lease(path)
+        if lease and lease.get("udid"):
+            out.append((path, lease))
+    return out
+
+
+def ps_table() -> dict[int, tuple[int, str]]:
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    table: dict[int, tuple[int, str]] = {}
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), parts[2] if len(parts) > 2 else "")
+    return table
+
+
+def ios_sim_tree(udid: str, table: dict[int, tuple[int, str]] | None = None) -> list[int]:
+    """launchd_sim of this simulator first, then every descendant: the processes that run the simulated phone."""
+    table = table if table is not None else ps_table()
+    marker = f"/Devices/{udid}/"
+    roots = [pid for pid, (_ppid, cmd) in table.items() if cmd.startswith("launchd_sim") and marker in cmd]
+    children: dict[int, list[int]] = {}
+    for pid, (ppid, _cmd) in table.items():
+        children.setdefault(ppid, []).append(pid)
+    out: list[int] = list(roots)
+    stack = list(roots)
+    while stack:
+        for child in children.get(stack.pop(), []):
+            if child not in out:
+                out.append(child)
+                stack.append(child)
+    return out
+
+
+def signal_pids(pids: list[int], sig: int) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+# The guardian resumes a frozen device when the watcher is gone (killed, crashed) while the flag still exists.
+# Args: pid file, flag file, retries, resume command... A recycled pid does not fool it: it must still be a sim-pool watcher.
+GUARD_SCRIPT = (
+    'p=$1; f=$2; t=$3; shift 3; '
+    'while [ -e "$f" ] && w=$(cat "$p" 2>/dev/null) && [ -n "$w" ] && ps -p "$w" -o command= 2>/dev/null | grep -q "sim-pool.* watch"; do sleep 2; done; '
+    'if [ -e "$f" ]; then i=0; while ! "$@" >/dev/null 2>&1 && [ "$i" -lt "$t" ]; do i=$((i+1)); sleep 2; done; rm -f "$f"; fi'
+)
+
+
+def start_guardian(home: Path, flag: Path, command: list[str], retries: int) -> bool:
+    try:
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", GUARD_SCRIPT, "sim-pool-guard", str(home / "watch.pid"), str(flag), str(retries), *command],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+    except OSError:
+        return False
+    threading.Thread(target=proc.wait, daemon=True).start()  # reap it when it ends
+    return True
+
+
+def pause_device(home: Path, lease: dict[str, Any]) -> bool:
+    """Freeze the device: Android emu avd pause, iOS SIGSTOP of the launchd_sim process tree. Idempotent.
+
+    The flag file is written before anything is stopped and removed again if any step fails, so a failure (or Ctrl-C) between
+    the stop and the end of this function cannot leave a frozen device that nobody knows about."""
+    udid = lease["udid"]
+    if is_paused(home, udid):
+        return True
+    flag = paused_path(home, udid)
+    paused_dir(home).mkdir(parents=True, exist_ok=True)
+    table = ps_table() if not is_android_lease(lease) else {}
+    if is_android_lease(lease):
+        record: dict[str, Any] = {"kind": "android", "serial": udid, "paused_at": now_iso()}
+    else:
+        tree = ios_sim_tree(udid, table)
+        if not tree:
+            return False
+        record = {"kind": "ios", "pids": tree, "procs": {str(p): table[p][1][:60] for p in tree}, "paused_at": now_iso()}
+    write_lease(flag, record)
+    old_term = signal.signal(signal.SIGTERM, signal.default_int_handler)  # SIGTERM unwinds like Ctrl-C
+    try:
+        if is_android_lease(lease):
+            if adb_run(["-s", udid, "emu", "avd", "pause"]) is None:
+                flag.unlink(missing_ok=True)
+                return False
+            resume_cmd = [adb_bin() or "adb", "-s", udid, "emu", "avd", "resume"]
+            retries = 30
+        else:
+            signal_pids(tree[:1], signal.SIGSTOP)  # launchd_sim first: it can no longer start children
+            table = ps_table()
+            tree = ios_sim_tree(udid, table)
+            signal_pids(tree, signal.SIGSTOP)
+            write_lease(flag, {**record, "pids": tree, "procs": {str(p): table[p][1][:60] for p in tree if p in table}})
+            resume_cmd = ["kill", "-CONT", *[str(p) for p in tree]]
+            retries = 0
+        if not start_guardian(home, flag, resume_cmd, retries):
+            raise OSError("guardian did not start")
+    except BaseException:
+        resume_paused(home, udid)
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, old_term)
+    return True
+
+
+def resume_paused(home: Path, udid: str) -> str:
+    """Unfreeze a paused device. Idempotent. Returns "resumed", "none" (it was not paused) or "failed" (flag kept, retry)."""
+    record = read_paused(home, udid)
+    flag = paused_path(home, udid)
+    if record is None:
+        flag.unlink(missing_ok=True)
+        return "none"
+    if record.get("kind") == "android":
+        serial = record.get("serial", udid)
+        if adb_run(["-s", serial, "emu", "avd", "resume"]) is None:
+            listed = adb_serials()
+            if listed is None or serial in listed:
+                return "failed"  # adb is down or the emulator did not answer: keep the flag, try again
+            # the emulator is gone: nothing left to unfreeze
+    else:
+        table = ps_table()
+        current = set(ios_sim_tree(udid, table))
+        recorded = {int(p): c for p, c in (record.get("procs") or {}).items()}
+        # a recorded pid is signalled only while it still looks like the process that was stopped (pids get reused)
+        same = {p for p, c in recorded.items() if p in table and table[p][1][:60] == c}
+        signal_pids(sorted(current | same), signal.SIGCONT)
+    flag.unlink(missing_ok=True)
+    return "resumed"
+
+
+def resume_all_paused(home: Path) -> list[str]:
+    return [udid for udid in paused_udids(home) if resume_paused(home, udid) == "resumed"]
+
+
+def ensure_awake(home: Path, lease: dict[str, Any]) -> None:
+    """Called before a lease is dropped or its device stopped: a frozen process tree must never be left behind."""
+    resume_paused(home, lease.get("udid", ""))
+
+
+def watcher_running(home: Path) -> bool:
+    ensure_layout(home)
+    with open(home / "watch.lock", "a+") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    return False
+
+
+def ensure_watcher(home: Path, wait: bool = False) -> bool:
+    """Start the watcher when none runs; True when one runs (or, with wait, is up and has written its pid within 3 s)."""
+    if not watcher_running(home):
+        if os.environ.get("SIM_POOL_NO_WATCH"):
+            return False
+        log = open(home / "watch.log", "ab")
+        try:
+            subprocess.Popen(
+                [sys.executable, os.path.abspath(__file__), "watch"],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+            )
+        except OSError:
+            return False
+        finally:
+            log.close()
+    if not wait:
+        return True
+    return _wait_until(lambda: watcher_running(home) and (home / "watch.pid").is_file() and bool((home / "watch.pid").read_text().strip()), 3)
+
+
+UDID_RE = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+SELF_RE = re.compile(r"^(\S*[Pp]ython\S*\s+)?(\S*/)?sim-pool(\s|$)|sim-pool-guard")  # macOS shows the framework binary as .../Python
+SIMCTL_DEVICE_RE = re.compile(
+    r"\bsimctl\s+(io|spawn|launch|install|uninstall|openurl|terminate|push|addmedia|get_app_container|status_bar|ui|"
+    r"keychain|privacy|location|listapps|appinfo|pbcopy|pbpaste|diagnose|erase|bootstatus|shutdown|boot|getenv|setenv|"
+    r"logverbose|notify_post|icloud_sync)\b"
+)
+ADB_DEVICE_RE = re.compile(
+    r"(^|[\s/])adb\s.*\b(shell|install|install-multiple|uninstall|push|pull|logcat|exec-out|emu|forward|reverse|"
+    r"instrument|bugreport|wait-for-device)\b"
+)
+POWER_CONTROL_RE = re.compile(r"\bemu\s+(avd\s+(pause|resume)|kill)\b")  # what sim-pool itself runs to freeze, wake or stop an emulator
+AGENT_DEVICE_CLI_RE = re.compile(r"(^|[\s/])agent-device(@[\w.-]+)?(\.m?[jt]s)?(\s|$)")  # the CLI itself; not its helper processes living in .../agent-device/...
+AGENT_DEVICE_SKIP_RE = re.compile(r"agent-device\S*\s+(devices|session|doctor|help|prepare|--version|-v)\b")
+AGENT_DEVICE_HELPER_RE = re.compile(r"daemon\.[mc]?js|snapshot-bridge|--idle-timeout")
+OTHER_DEVICE_TOOLS_RE = re.compile(r"(^|[\s/])(maestro|idb|detox|appium|flutter|fastlane|xctrace)(\s|$)")
+GRADLE_CONNECTED_RE = re.compile(r"(?i)gradle.*\bconnected\w*(androidtest|check)\b|\bconnected\w*androidtest\b")
+
+
+def classify_use(cmd: str, ids: list[str], sessions: dict[str, str]) -> tuple[set[str], set[str]]:
+    """Which leased devices does this command line use? -> (named device ids, platforms woken as a whole)."""
+    if SELF_RE.search(cmd) or POWER_CONTROL_RE.search(cmd) or "AgentDeviceRunnerUITests" in cmd:  # sim-pool itself; the idle agent-device XCTest runner
+        return set(), set()
+    named = {i for i in ids if re.search(r"(?<![\w/.-])" + re.escape(i) + r"(?![\w-])", cmd)}
+    for session, udid in sessions.items():
+        if re.search(r"--session[= ]" + re.escape(session) + r"(\s|$)", cmd):
+            named.add(udid)
+    if named:
+        return named, set()
+    wake: set[str] = set()
+    if (SIMCTL_DEVICE_RE.search(cmd) and not UDID_RE.search(cmd)) or (
+        re.search(r"xcodebuild\s.*\btest(-without-building)?\b", cmd) and "id=" not in cmd and "-destination" in cmd
+    ):
+        wake.add("ios")
+    if ADB_DEVICE_RE.search(cmd) and not re.search(r"\s-s\s|\s-t\s", cmd):
+        wake.add("android")
+    if GRADLE_CONNECTED_RE.search(cmd):
+        wake.add("android")
+    # agent-device with a session we cannot map to a leased device (or no session): it may reach any device of its platform.
+    if AGENT_DEVICE_CLI_RE.search(cmd) and not AGENT_DEVICE_SKIP_RE.search(cmd) and not AGENT_DEVICE_HELPER_RE.search(cmd) \
+            and not UDID_RE.search(cmd) and not re.search(r"--(serial|udid)\b", cmd):
+        platform = re.search(r"--platform[= ](ios|android)", cmd)
+        wake.update({platform.group(1)} if platform else {"ios", "android"})
+    if OTHER_DEVICE_TOOLS_RE.search(cmd) and not UDID_RE.search(cmd):
+        wake.update({"ios", "android"})
+    return set(), wake
+
+
+def agent_device_sessions(ids: list[str]) -> dict[str, str]:
+    """agent-device session -> leased device, from its claim files (a session name need not be the lease's)."""
+    claims = Path(os.environ.get("SIM_POOL_AGENT_DEVICE_DIR") or Path.home() / ".agent-device") / "device-claims"
+    out: dict[str, str] = {}
+    if not claims.is_dir():
+        return out
+    for path in claims.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        device = (data.get("device") or {}).get("id")
+        session = data.get("session") or ""
+        if device in ids and re.fullmatch(r"[A-Za-z0-9_.-]{3,}", session):
+            out[session] = device
+    return out
+
+
+def scan_device_use(leases: list[dict[str, Any]]) -> tuple[set[str], set[str], dict[str, str]]:
+    ids = [l["udid"] for l in leases]
+    sessions = {l["session"]: l["udid"] for l in leases if re.fullmatch(r"[A-Za-z0-9_.-]{3,}", l.get("session") or "")}
+    sessions.update(agent_device_sessions(ids))
+    pattern = "|".join(ids + list(sessions) + ["simctl", "adb", "agent-device", "xcodebuild", "gradle", "AndroidTest",
+                                               "maestro", "idb", "detox", "appium", "flutter", "fastlane", "xctrace"])
+    try:
+        proc = subprocess.run(["pgrep", "-fl", pattern], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return set(ids), set(), {}  # cannot look: count everything as used, never freeze blind
+    if proc.returncode not in (0, 1):  # 1 = no match; anything else is pgrep failing
+        return set(ids), set(), {}
+    named: set[str] = set()
+    wake: set[str] = set()
+    why: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        _pid, _, cmd = line.strip().partition(" ")
+        n, w = classify_use(cmd, ids, sessions)
+        if os.environ.get("SIM_POOL_IGNORE_UNADDRESSED"):
+            w = set()  # tests on a busy host: other agents' unaddressed adb/simctl calls must not count
+        for key in n | w:
+            why.setdefault(key, cmd[:200])
+        named |= n
+        wake |= w
+    return named, wake, why
+
+
+def device_ready(lease: dict[str, Any]) -> bool:
+    if is_android_lease(lease):
+        out = adb_run(["-s", lease["udid"], "shell", "getprop", "sys.boot_completed"], timeout=10)
+        return out is not None and out.strip() == "1"
+    return str(simctl_devices().get(lease["udid"], {}).get("state", "")).lower() == "booted"
+
+
+def shutdown_device(home: Path, lease: dict[str, Any]) -> bool:
+    """Power the device off but keep the lease; the watcher boots it again on the next use. False when it did not stop."""
+    udid = lease["udid"]
+    if resume_paused(home, udid) == "failed":
+        return False
+    if is_android_lease(lease):
+        stop_android_emulator(lease)
+        if not _wait_until(lambda: (lambda s: s is not None and udid not in s)(adb_serials()), 10):
+            return False  # still there (or adb cannot tell): keep the lease as it was, try again later
+        lease["emulator_pid"] = 0
+    else:
+        if str(simctl_devices().get(udid, {}).get("state", "")).lower() != "booted":
+            return False
+        subprocess.run(["simslim", "shutdown", udid], capture_output=True, text=True, timeout=120)
+    lease["auto_off"] = True
+    lease["off_at"] = now_iso()
+    return True
+
+
+def boot_device(home: Path, config: dict[str, Any], lease: dict[str, Any]) -> None:
+    """Start booting an auto-shutdown device (does not wait); the watcher clears booting_since when it is up."""
+    if is_android_lease(lease):
+        acfg = android_config(config)
+        acfg["headless"] = bool(lease.get("headless", True))
+        proc = start_android_emulator(home, acfg, lease["avd"], int(lease["port"]), int(lease.get("vsync_rate", acfg["vsync_rate"])), int(lease.get("cores", acfg["cores"])))
+        lease["emulator_pid"] = proc.pid
+        threading.Thread(target=proc.wait, daemon=True).start()  # reap it when it ends
+    else:
+        proc = subprocess.Popen(["simslim", "boot", lease["udid"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        threading.Thread(target=proc.wait, daemon=True).start()
+    lease["booting_since"] = time.time()
+
+
+def watch_log(message: str) -> None:
+    print(f"{now_iso()} {message}", flush=True)  # the watcher's stdout is <home>/watch.log
+
+
+def lease_epoch(lease: dict[str, Any], key: str) -> float | None:
+    value = lease.get(key)
+    if isinstance(value, (int, float)):
+        return float(value)
+    return None
+
+
+def still_idle(leases_now: list[dict[str, Any]], lease: dict[str, Any]) -> bool:
+    """A fresh look right before freezing or powering off: the earlier scan may be seconds old by now."""
+    named, wake, _why = scan_device_use(leases_now)
+    return lease["udid"] not in named and ("android" if is_android_lease(lease) else "ios") not in wake
+
+
+def watch_tick(home: Path, config: dict[str, Any], state: dict[str, dict[str, float]]) -> bool:
+    """One pass. Returns False when there is nothing left to watch (the watcher then exits)."""
+    idle = idle_config(config)
+    entries = all_leases(home)
+    needs_wake = bool(paused_udids(home)) or any(l.get("auto_off") or l.get("booting_since") for _p, l in entries)
+    if not entries and not paused_udids(home):
+        return False
+    if not idle["enabled"] and not needs_wake:
+        return False
+    named, wake, why = scan_device_use([l for _p, l in entries])
+    now = time.time()
+    live_ids = {l.get("lease_id") for _p, l in entries}
+    for key in [k for k in state if k not in live_ids]:
+        del state[key]  # the idle clock belongs to a lease, not to a UDID that another agent may lease next
+
+    def clock(lease: dict[str, Any]) -> dict[str, float]:
+        st = state.setdefault(lease.get("lease_id", ""), {"last": lease_epoch(lease, "last_used_at") or now, "retry": 0.0, "persist": now})
+        file_last = lease_epoch(lease, "last_used_at")  # acquire, resume and renew write it
+        if file_last and file_last > st["last"]:
+            st["last"] = file_last
+        return st
+
+    # Wake first and without the pool lock: resuming is idempotent, and a command that hangs on a frozen device must not
+    # wait for whatever else (release, gc, a shutdown) holds the lock. Dying leases are woken too.
+    for _path, lease in entries:
+        udid = lease["udid"]
+        platform = "android" if is_android_lease(lease) else "ios"
+        if (udid in named or platform in wake) and is_paused(home, udid):
+            clock(lease)["last"] = now
+            if resume_paused(home, udid) == "resumed":
+                watch_log(f"WAKE {udid} by: {why.get(udid) or why.get(platform)}")
+    with pool_lock(home):
+        for path, _stale in all_leases(home):
+            lease = read_lease(path)
+            if not lease or lease.get("acquire_pending"):
+                continue
+            if should_drop_lease(lease, config)[0]:
+                continue  # gc owns dead and expired leases (and resumes them first)
+            udid = lease["udid"]
+            platform = "android" if is_android_lease(lease) else "ios"
+            st = clock(lease)
+            by_name = udid in named
+            used = by_name or platform in wake
+            dirty = False
+            if lease.get("booting_since"):
+                st["last"] = now
+                if device_ready(lease):
+                    lease.pop("booting_since", None)
+                    lease["auto_off"] = False
+                    dirty = True
+                elif now - float(lease["booting_since"]) > int(android_config(config)["boot_timeout"]) + ANDROID_BOOT_GRACE:
+                    lease.pop("booting_since", None)  # gave up: still off, the next use tries again
+                    if is_android_lease(lease):
+                        stop_android_emulator(lease)
+                    dirty = True
+            elif used:
+                st["last"] = now
+                # only a command that names the device boots it: an unaddressed one (adb shell, simctl booted) must not
+                # boot every shut-down device of its platform
+                if by_name and lease.get("auto_off"):
+                    boot_device(home, config, lease)
+                    watch_log(f"BOOT {udid} by: {why.get(udid)}")
+                    dirty = True
+            elif idle["enabled"] and not lease.get("no_idle") and not lease.get("auto_off"):
+                idle_for = now - st["last"]
+                shutdown_after = int(idle["shutdown_after_seconds"])
+                pause_after = int(idle["pause_after_seconds"])
+                due_shutdown = shutdown_after > 0 and not lease.get("no_auto_shutdown") and idle_for >= shutdown_after and now >= st["retry"]
+                due_pause = pause_after > 0 and idle_for >= pause_after and now >= st["retry"] and not is_paused(home, udid)
+                if (due_shutdown or due_pause) and not still_idle([l for _p, l in all_leases(home)], lease):
+                    st["last"] = now
+                elif due_shutdown:
+                    dirty = shutdown_device(home, lease)
+                    watch_log(f"SHUTDOWN {udid} idle {idle_for:.0f}s" if dirty else f"SHUTDOWN {udid} skipped (not stopped)")
+                    if not dirty:
+                        st["retry"] = now + 60
+                elif due_pause:
+                    ok = pause_device(home, lease)
+                    watch_log(f"PAUSE {udid} idle {idle_for:.0f}s" if ok else f"PAUSE {udid} skipped (no running device)")
+                    if not ok:
+                        st["retry"] = now + 30
+            if dirty or (now - st["persist"] >= 30 and lease_epoch(lease, "last_used_at") != st["last"]):
+                lease["last_used_at"] = st["last"]
+                st["persist"] = now
+                write_lease(path, lease)
+    return True
+
+
+def cmd_watch(home: Path) -> int:
+    ensure_layout(home)
+    lock = open(home / "watch.lock", "a+")
+    try:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return EXIT_OK  # one watcher per pool home
+    (home / "watch.pid").write_text(str(os.getpid()))
+    try:
+        log = home / "watch.log"
+        if log.stat().st_size > 1_000_000:
+            log.write_text("")  # stdout is appended to it: keep it small
+    except OSError:
+        pass
+    stop: list[int] = []
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda *_: stop.append(1))
+    state: dict[str, dict[str, float]] = {}
+    last_gc = time.time()
+    quiet_since = time.time()
+    try:
+        while not stop and (home / "leases").is_dir():
+            config = {}
+            try:
+                config = load_config(home)
+                busy = watch_tick(home, config, state)
+            except Exception:  # never die frozen: wake everything, report, keep going
+                import traceback
+                traceback.print_exc()
+                sys.stderr.flush()
+                resume_all_paused(home)
+                busy = True
+            if time.time() - last_gc >= 60:
+                last_gc = time.time()
+                try:
+                    with pool_lock(home):
+                        gc(home, config or load_config(home))
+                except Exception:
+                    import traceback
+                    traceback.print_exc()
+            if busy:
+                quiet_since = time.time()
+            elif time.time() - quiet_since >= 30:  # nothing to watch for a while: exit (acquire starts it again)
+                break
+            idle = idle_config(config)
+            # Fast while a device is frozen or off: a command that hangs on a frozen device is caught on any tick, but one
+            # that fails at once on a powered-off device lives only a moment.
+            fast = bool(paused_udids(home)) or any(l.get("auto_off") or l.get("booting_since") for _p, l in all_leases(home))
+            time.sleep(float(idle["wake_poll_seconds"] if fast else idle["poll_seconds"]))
+    finally:
+        resume_all_paused(home)
+        (home / "watch.pid").unlink(missing_ok=True)
+    return EXIT_OK
+
+
+def find_lease_for(home: Path, args: argparse.Namespace) -> tuple[Path | None, dict[str, Any] | None]:
+    if getattr(args, "lease", ""):
+        return find_lease_by_id(home, args.lease)
+    udid = getattr(args, "udid", "") or getattr(args, "serial", "")
+    if udid:
+        path = lease_path(home, udid)
+        return path, read_lease(path)
+    return None, None
+
+
+def cmd_pause(args: argparse.Namespace, home: Path) -> int:
+    ensure_layout(home)
+    if not (args.lease or args.udid or args.serial):
+        print("pause requires --lease, --udid or --serial", file=sys.stderr)
+        return EXIT_ERROR
+    if not ensure_watcher(home, wait=True):
+        print("WATCHER_UNAVAILABLE: nothing would wake the device on its next use, so it is not paused", file=sys.stderr)
+        return EXIT_ERROR
+    with pool_lock(home):
+        path, lease = find_lease_for(home, args)
+        if not lease:
+            print("NO_LEASE", file=sys.stderr)
+            return EXIT_ERROR
+        if lease.get("auto_off"):
+            print(f"POWERED_OFF udid={lease['udid']}")
+            return EXIT_OK
+        if not pause_device(home, lease):
+            print(f"PAUSE_FAILED udid={lease['udid']} (not booted?)", file=sys.stderr)
+            return EXIT_ERROR
+        print(f"PAUSED udid={lease['udid']}")
+    return EXIT_OK
+
+
+def cmd_resume(args: argparse.Namespace, home: Path) -> int:
+    ensure_layout(home)
+    if not (args.lease or args.udid or args.serial):
+        print("resume requires --lease, --udid or --serial", file=sys.stderr)
+        return EXIT_ERROR
+    config = load_config(home)
+    with pool_lock(home):
+        path, lease = find_lease_for(home, args)
+        if not lease:
+            print("NO_LEASE", file=sys.stderr)
+            return EXIT_ERROR
+        udid = lease["udid"]
+        outcome = resume_paused(home, udid)
+        if outcome == "failed":
+            print(f"RESUME_FAILED udid={udid} (adb did not answer; the device is still paused)", file=sys.stderr)
+            return EXIT_ERROR
+        if outcome == "resumed":
+            lease["last_used_at"] = time.time()
+            write_lease(path, lease)
+            print(f"RESUMED udid={udid}")
+            return EXIT_OK
+        if not lease.get("auto_off"):
+            print(f"RUNNING udid={udid}")
+            return EXIT_OK
+        if not lease.get("booting_since"):
+            boot_device(home, config, lease)
+            write_lease(path, lease)
+    boot_timeout = int(android_config(config)["boot_timeout"])
+    if not _wait_until(lambda: device_ready(lease), boot_timeout):
+        print(f"BOOT_FAILED udid={udid}", file=sys.stderr)
+        return EXIT_ERROR
+    with pool_lock(home):
+        fresh = read_lease(path)
+        if fresh:
+            fresh.pop("booting_since", None)
+            fresh["auto_off"] = False
+            fresh["last_used_at"] = time.time()
+            write_lease(path, fresh)
+    print(f"BOOTED udid={udid}")
+    return EXIT_OK
+
+
+def power_label(home: Path, lease: dict[str, Any]) -> str:
+    if is_paused(home, lease.get("udid", "")):
+        return "paused"
+    if lease.get("booting_since"):
+        return "booting"
+    return "off" if lease.get("auto_off") else "on"
 
 
 def cmd_status(home: Path) -> int:
@@ -1244,7 +1885,7 @@ def cmd_status(home: Path) -> int:
         lease_id = lease.get("lease_id", "")
         print(
             f"LEASED\t{udid}\t{name}\t{state}\t{kind}\t"
-            f"lease_id={lease_id}\towner={owner}\tproject={project}\tpid={pid}\texpires_at={expires}"
+            f"lease_id={lease_id}\towner={owner}\tproject={project}\tpid={pid}\texpires_at={expires}\tpower={power_label(home, lease)}"
         )
     android_rows = android_leases(home)
     if config.get("android") or android_rows:
@@ -1258,7 +1899,7 @@ def cmd_status(home: Path) -> int:
             print(
                 f"LEASED\t{lease.get('udid')}\t{lease.get('avd')}\tandroid\t{lease.get('state', 'emulator')}\t"
                 f"lease_id={lease.get('lease_id')}\towner={lease.get('owner')}\tproject={lease.get('project')}\t"
-                f"pid={lease.get('pid')}\texpires_at={lease.get('expires_at')}"
+                f"pid={lease.get('pid')}\texpires_at={lease.get('expires_at')}\tpower={power_label(home, lease)}"
             )
     return EXIT_OK
 
@@ -1312,6 +1953,7 @@ def cmd_renew(args: argparse.Namespace, home: Path) -> int:
             return EXIT_ERROR
         drop, reason = should_drop_lease(lease, config)
         if drop:
+            ensure_awake(home, lease)
             remove_lease(path)
             print(f"LEASE_GONE reason={reason}", file=sys.stderr)
             return EXIT_ERROR
@@ -1321,6 +1963,11 @@ def cmd_renew(args: argparse.Namespace, home: Path) -> int:
         ).replace(microsecond=0).isoformat()
         lease["expires_at"] = expires_iso
         lease["ttl_seconds"] = ttl
+        if lease.get("auto_off") and not lease.get("booting_since"):
+            # a renew means the agent is still working: power the device back on (a command that fails at once on an off
+            # device is easily missed by the watcher)
+            boot_device(home, config, lease)
+            lease["last_used_at"] = time.time()
         write_lease(path, lease)
         print(f"LEASE_ID={lease['lease_id']}")
         print(f"EXPIRES_AT={expires_iso}")
@@ -1343,6 +1990,9 @@ def cmd_release(args: argparse.Namespace, home: Path) -> int:
         if path and lease:
             cleanup_ephemeral_lease(home, config, lease)
             remove_lease(path)
+            udid = lease.get("udid", "")
+            if not is_android_lease(lease) and is_ephemeral_udid(config, udid) and str(simctl_devices().get(udid, {}).get("state", "")).lower() == "booted":
+                subprocess.run(["xcrun", "simctl", "shutdown", udid], capture_output=True, text=True)  # a released clone must not stay booted
     return EXIT_OK
 
 
@@ -1350,6 +2000,8 @@ def cmd_force_release(args: argparse.Namespace, home: Path) -> int:
     with pool_lock(home):
         path = lease_path(home, args.udid)
         lease = read_lease(path)
+        if lease:
+            ensure_awake(home, lease)
         if lease and is_android_lease(lease):
             cleanup_android_lease(lease)
         if remove_lease(path):
@@ -1377,6 +2029,7 @@ def cmd_unregister(args: argparse.Namespace, home: Path) -> int:
         config = load_config(home)
         config["devices"] = [d for d in config.get("devices", []) if d != args.udid]
         save_config(home, config)
+        resume_paused(home, args.udid)
         remove_lease(lease_path(home, args.udid))
     print(f"UNREGISTERED {args.udid}")
     return EXIT_OK
@@ -1505,6 +2158,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_acquire.add_argument("--avd", default="", help="Android: AVD to boot (default: the least-used configured AVD)")
     p_acquire.add_argument("--no-clone", action="store_true", help="Android: wait for a busy AVD instead of cloning it")
     p_acquire.add_argument("--window", action="store_true", help="Android: show the emulator window (default headless)")
+    p_acquire.add_argument("--motion", action="store_true", help="Android: 60 Hz and 4 cores (evidence of animation or scroll smoothness); default is the config vsync_rate/cores")
+    p_acquire.add_argument("--no-idle", action="store_true", help="Never auto-pause or auto-shut down this lease")
+    p_acquire.add_argument("--no-auto-shutdown", action="store_true", help="Auto-pause is fine, but never shut the device down (its app state must survive)")
     p_acquire.add_argument("--timeout", type=int, default=None)
     p_acquire.add_argument("--ttl", type=int, default=None)
     p_acquire.add_argument("--holder-pid", type=int, default=None)
@@ -1526,6 +2182,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_release = sub.add_parser("release", help="Drop a lease")
     p_release.add_argument("--lease", default="")
     p_release.add_argument("--udid", default="")
+
+    for name, text in (("pause", "Freeze a leased device (0 CPU); it wakes by itself when a command names it"), ("resume", "Unfreeze a paused device, or boot one the idle watcher shut down")):
+        p_pw = sub.add_parser(name, help=text)
+        p_pw.add_argument("--lease", default="")
+        p_pw.add_argument("--udid", default="")
+        p_pw.add_argument("--serial", default="", help="Android adb serial (same as --udid)")
+    sub.add_parser("watch", help="Idle watcher (started by acquire; one per pool home)")
 
     p_force = sub.add_parser("force-release", help="Drop lease without owner check (user-approved)")
     p_force.add_argument("--udid", required=True)
@@ -1556,9 +2219,21 @@ def main() -> int:
             return cmd_init_android(home, force=args.force)
         return cmd_init(home, force=args.force)
     if args.command == "acquire":
-        return cmd_acquire(args, home)
+        code = cmd_acquire(args, home)
+        if code == EXIT_OK:
+            ensure_watcher(home)
+        return code
     if args.command == "renew":
-        return cmd_renew(args, home)
+        code = cmd_renew(args, home)
+        if code == EXIT_OK:
+            ensure_watcher(home)
+        return code
+    if args.command == "pause":
+        return cmd_pause(args, home)
+    if args.command == "resume":
+        return cmd_resume(args, home)
+    if args.command == "watch":
+        return cmd_watch(home)
     if args.command == "release":
         return cmd_release(args, home)
     if args.command == "force-release":

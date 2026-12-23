@@ -14,7 +14,10 @@ def up_serials():
 
 if args[:1] == ["devices"]:
     print("List of devices attached")
+    hide = os.environ.get("FAKE_HIDE_PAUSED")
     for s in up_serials():
+        if hide and (state / f"{s}.paused").exists():
+            continue  # a frozen emulator that adb stops listing
         print(f"{s}\tdevice")
     for s in filter(None, os.environ.get("FAKE_EXTERNAL", "").split(",")):
         print(f"{s}\tdevice")
@@ -23,8 +26,30 @@ if args[:1] == ["devices"]:
 if args[:1] == ["-s"]:
     serial, rest = args[1], args[2:]
     up = state / f"{serial}.up"
+    paused = state / f"{serial}.paused"
+    if rest[:3] == ["emu", "avd", "pause"]:
+        paused.write_text("1")
+        print("OK")
+        sys.exit(0)
+    if rest[:3] == ["emu", "avd", "resume"]:
+        if os.environ.get("FAKE_RESUME_FAIL"):
+            sys.exit(1)
+        paused.unlink(missing_ok=True)
+        print("OK")
+        sys.exit(0)
+    if rest[:2] == ["emu", "kill"]:
+        with open(state / "kill.log", "a") as f:
+            f.write(serial + "\n")
+    if rest[:2] == ["emu", "kill"] and paused.exists():
+        (state / f"{serial}.kill_while_paused").write_text("1")  # a frozen emulator was stopped without resuming first
+    if rest[:1] == ["shell"] and rest[:3] != ["shell", "getprop", "sys.boot_completed"]:
+        if paused.exists():  # a real one hangs here
+            with open(state / "hung.log", "a") as f:
+                f.write(serial + "\n")
+            sys.exit(7)
+        sys.exit(0)
     if rest[:3] == ["shell", "getprop", "sys.boot_completed"]:
-        booted = up.exists() and time.time() - float(up.read_text()) >= delay
+        booted = up.exists() and not paused.exists() and time.time() - float(up.read_text()) >= delay
         print("1" if booted else "")
         sys.exit(0)
     if rest[:3] == ["emu", "avd", "name"]:

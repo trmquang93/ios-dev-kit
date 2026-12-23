@@ -4,6 +4,8 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SIM_POOL="$(cd "$SCRIPT_DIR/.." && pwd)/scripts/sim-pool"
+export SIM_POOL_NO_WATCH=1  # acquire starts an idle watcher by itself; tests that are not about it must not leave one behind
+export SIM_POOL_IGNORE_UNADDRESSED=1
 
 TESTS_PASSED=0
 TESTS_FAILED=0
@@ -55,6 +57,7 @@ make_avds() {
 clone_names() { ls "$ANDROID_AVD_HOME" | grep '^simpool-' || true; }
 
 teardown_pool() {
+    stop_watcher 2>/dev/null
     # kill any fake emulators still up, then remove state
     for pidfile in "$FAKE_ANDROID_DIR"/*.pid; do
         [ -f "$pidfile" ] && kill "$(cat "$pidfile")" 2>/dev/null
@@ -420,6 +423,220 @@ JSON
     rm -rf "$AGENT_SIM_POOL_HOME"
 }
 
+
+# --- idle power: pause, resume, auto pause / shutdown / wake ---------------------------------------------------
+
+wait_for() { local n=$(( $2 * 10 )); for _ in $(seq 1 "$n"); do eval "$1" && return 0; sleep 0.1; done; return 1; }
+set_cfg() { # set_cfg '<python statement on config dict c>'
+    python3 - "$AGENT_SIM_POOL_HOME" "$1" <<'PY'
+import json, sys
+from pathlib import Path
+h = Path(sys.argv[1]); c = json.loads((h / "config.json").read_text()); exec(sys.argv[2])
+(h / "config.json").write_text(json.dumps(c))
+PY
+}
+fast_idle() { set_cfg "c['idle'] = {'pause_after_seconds': ${1:-2}, 'shutdown_after_seconds': ${2:-0}, 'poll_seconds': 0.3, 'wake_poll_seconds': 0.2}"; }
+start_watcher() { "$SIM_POOL" watch > "$AGENT_SIM_POOL_HOME/watch.out" 2>&1 & WATCH_PID=$!; wait_for '[ -s "$AGENT_SIM_POOL_HOME/watch.pid" ]' 5; }
+stop_watcher() { if [ -n "${WATCH_PID:-}" ]; then kill "$WATCH_PID" 2>/dev/null; wait "$WATCH_PID" 2>/dev/null; WATCH_PID=; fi; return 0; }
+is_paused() { [ -f "$FAKE_ANDROID_DIR/$1.paused" ]; }
+flag_of() { echo "$AGENT_SIM_POOL_HOME/paused/$1.json"; }
+# use_cmd <serial> <seconds>: a process that names the device on its command line, like adb -s <serial> shell ...
+use_cmd() { bash -c "sleep $2; true" "adb -s $1 shell input tap" & USE_PID=$!; }
+
+test_resume_failure_keeps_flag_and_gc_retries() {
+    # Why: a failed "emu avd resume" (adb restarting, emulator not answering) used to delete the flag, so the frozen
+    # emulator was forgotten for good.
+    setup_pool; make_avds; fast_idle 600; start_watcher
+    local out serial
+    out=$(acquire rf1 --avd avd_a 2>&1); serial=$(field "$out" UDID)
+    pout=$("$SIM_POOL" pause --serial "$serial" 2>&1); is_paused "$serial" || { fail "resume-failure test: not paused: $pout"; stop_watcher; teardown_pool; return; }
+    FAKE_RESUME_FAIL=1 "$SIM_POOL" resume --serial "$serial" >/dev/null 2>&1
+    if is_paused "$serial" && [ -f "$(flag_of "$serial")" ]; then pass "a failed resume keeps the paused flag"; else fail "failed resume forgot the paused emulator"; fi
+    "$SIM_POOL" resume --serial "$serial" >/dev/null 2>&1
+    if ! is_paused "$serial" && [ ! -f "$(flag_of "$serial")" ]; then pass "the next resume unfreezes it"; else fail "retry did not unfreeze the emulator"; fi
+    stop_watcher; teardown_pool
+}
+
+test_paused_emulator_hidden_from_adb_is_not_dropped() {
+    # Why: gc drops an Android lease whose emulator vanished from adb; a frozen emulator may stop answering adb.
+    setup_pool; make_avds; fast_idle 600; start_watcher
+    local out serial lease
+    out=$(acquire hp1 --avd avd_a 2>&1); serial=$(field "$out" UDID); lease=$(field "$out" LEASE_ID)
+    "$SIM_POOL" pause --serial "$serial" >/dev/null 2>&1
+    set_cfg 'c["android"]["boot_timeout"] = 1'
+    sleep 1
+    python3 - "$AGENT_SIM_POOL_HOME/leases/$serial.json" <<'PY'
+import json, sys
+p = sys.argv[1]; l = json.load(open(p)); l["acquired_at"] = "2020-01-01T00:00:00+00:00"; json.dump(l, open(p, "w"))
+PY
+    FAKE_HIDE_PAUSED=1 "$SIM_POOL" gc >/dev/null 2>&1
+    if [ -f "$AGENT_SIM_POOL_HOME/leases/$serial.json" ]; then pass "gc keeps the lease of a paused emulator that adb stops listing"; else fail "gc dropped a paused emulator's lease"; fi
+    stop_watcher; teardown_pool
+}
+
+test_stop_never_kills_a_foreign_emulator() {
+    # Why: while a lease is auto-shut-down its serial can be taken by an emulator the pool did not start (Android Studio).
+    setup_pool; make_avds
+    local out serial lease
+    out=$(acquire fe1 --avd avd_a 2>&1); serial=$(field "$out" UDID); lease=$(field "$out" LEASE_ID)
+    python3 - "$AGENT_SIM_POOL_HOME/leases/$serial.json" <<'PY'
+import json, sys
+p = sys.argv[1]; l = json.load(open(p)); l["emulator_pid"] = 0; l["avd"] = "some_other_avd"; json.dump(l, open(p, "w"))
+PY
+    "$SIM_POOL" release --lease "$lease" >/dev/null 2>&1
+    if [ ! -s "$FAKE_ANDROID_DIR/kill.log" ]; then pass "release does not emu-kill an emulator that is neither ours by pid nor by AVD name"; else fail "release killed a foreign emulator"; fi
+    teardown_pool
+}
+
+test_emulator_flags_exact() {
+    setup_pool; make_avds
+    local out serial args want
+    out=$(acquire f1 --avd avd_a 2>&1); serial=$(field "$out" UDID); args=$(cat "$FAKE_ANDROID_DIR/$serial.args" 2>/dev/null)
+    want="-avd avd_a -read-only -port ${serial#emulator-} -no-audio -no-boot-anim -no-snapshot-save -gpu swiftshader_indirect -vsync-rate 15 -cores 2 -no-window"
+    [ "$args" = "$want" ] && pass "default emulator flags: 15 Hz, 2 cores" || fail "default emulator flags wrong: got [$args] want [$want]"
+    out=$(acquire f2 --avd avd_b --motion 2>&1); serial=$(field "$out" UDID); args=$(cat "$FAKE_ANDROID_DIR/$serial.args" 2>/dev/null)
+    want="-avd avd_b -read-only -port ${serial#emulator-} -no-audio -no-boot-anim -no-snapshot-save -gpu swiftshader_indirect -vsync-rate 60 -cores 4 -no-window"
+    [ "$args" = "$want" ] && pass "acquire --motion: 60 Hz, 4 cores" || fail "motion emulator flags wrong: got [$args] want [$want]"
+    set_cfg 'c["android"].update(vsync_rate=30, cores=3, gpu="host", motion_vsync_rate=90, motion_cores=6)'
+    out=$(acquire f4 2>&1); serial=$(field "$out" UDID); args=$(cat "$FAKE_ANDROID_DIR/$serial.args" 2>/dev/null)
+    [[ "$args" == *"-gpu host -vsync-rate 30 -cores 3 -no-window" ]] && pass "config vsync_rate, cores and gpu reach the emulator" || fail "config flags not applied: [$args]"
+    teardown_pool
+}
+
+test_pause_resume_idempotent() {
+    setup_pool; make_avds; fast_idle 600; start_watcher
+    local out serial lease
+    out=$(acquire pr1 --avd avd_a 2>&1); serial=$(field "$out" UDID); lease=$(field "$out" LEASE_ID)
+    "$SIM_POOL" pause --serial "$serial" > "$FAKE_ANDROID_DIR/p1" 2>&1; local c1=$?
+    "$SIM_POOL" pause --lease "$lease" > "$FAKE_ANDROID_DIR/p2" 2>&1; local c2=$?
+    if [ $c1 -eq 0 ] && [ $c2 -eq 0 ] && is_paused "$serial" && [ -f "$(flag_of "$serial")" ] && "$SIM_POOL" status | grep -q "power=paused"; then
+        pass "pause twice: exit 0 both times, emulator paused, status shows power=paused"
+    else
+        fail "pause not idempotent or not visible ($c1 $c2: $(cat "$FAKE_ANDROID_DIR/p1" "$FAKE_ANDROID_DIR/p2"))"
+    fi
+    "$SIM_POOL" resume --serial "$serial" > "$FAKE_ANDROID_DIR/r1" 2>&1; local r1=$?
+    "$SIM_POOL" resume --serial "$serial" > "$FAKE_ANDROID_DIR/r2" 2>&1; local r2=$?
+    if [ $r1 -eq 0 ] && [ $r2 -eq 0 ] && ! is_paused "$serial" && [ ! -f "$(flag_of "$serial")" ] && grep -q RESUMED "$FAKE_ANDROID_DIR/r1" && grep -q RUNNING "$FAKE_ANDROID_DIR/r2"; then
+        pass "resume twice: first resumes, second is a no-op"
+    else
+        fail "resume not idempotent ($(cat "$FAKE_ANDROID_DIR/r1" "$FAKE_ANDROID_DIR/r2"))"
+    fi
+    stop_watcher; teardown_pool
+}
+
+test_release_and_gc_resume_before_stop() {
+    setup_pool; make_avds; fast_idle 600; start_watcher
+    local out serial lease holder
+    out=$(acquire rl1 --avd avd_a 2>&1); serial=$(field "$out" UDID); lease=$(field "$out" LEASE_ID)
+    "$SIM_POOL" pause --serial "$serial" >/dev/null 2>&1
+    "$SIM_POOL" release --lease "$lease" >/dev/null 2>&1
+    if wait_gone "$serial" && [ ! -f "$FAKE_ANDROID_DIR/$serial.kill_while_paused" ] && ! is_paused "$serial" && [ ! -f "$(flag_of "$serial")" ]; then
+        pass "release resumes a paused emulator before stopping it"
+    else
+        fail "release stopped a frozen emulator or left it paused"
+    fi
+    sleep 0.2 & holder=$!
+    out=$("$SIM_POOL" acquire --platform android --holder-pid "$holder" --owner gc1 --session gc1 --avd avd_a 2>&1); serial=$(field "$out" UDID)
+    "$SIM_POOL" pause --serial "$serial" >/dev/null 2>&1
+    wait "$holder" 2>/dev/null
+    "$SIM_POOL" gc >/dev/null 2>&1
+    if wait_gone "$serial" && [ ! -f "$FAKE_ANDROID_DIR/$serial.kill_while_paused" ] && [ ! -f "$(flag_of "$serial")" ]; then
+        pass "gc of a dead holder resumes a paused emulator before stopping it"
+    else
+        fail "gc stopped a frozen emulator or left the flag"
+    fi
+    stop_watcher; teardown_pool
+}
+
+test_watcher_crash_recovers() {
+    setup_pool; make_avds; fast_idle 600; start_watcher
+    local out serial
+    out=$(acquire cr1 --avd avd_a 2>&1); serial=$(field "$out" UDID)
+    "$SIM_POOL" pause --serial "$serial" >/dev/null 2>&1
+    is_paused "$serial" || { fail "crash test: not paused"; stop_watcher; teardown_pool; return; }
+    kill -9 "$WATCH_PID"; wait "$WATCH_PID" 2>/dev/null; WATCH_PID=
+    if wait_for '! is_paused "$serial"' 8; then
+        pass "watcher killed (SIGKILL) while a device is paused: the guardian resumes it by itself"
+    else
+        fail "device stayed paused after the watcher was killed"
+    fi
+    sleep 1  # let the guardian finish removing its flag
+    # Guardian gone too: the next sim-pool command that runs gc resumes a flag nobody watches.
+    printf '{"kind":"android","serial":"%s"}\n' "$serial" > "$(flag_of "$serial")"; echo 1 > "$FAKE_ANDROID_DIR/$serial.paused"
+    "$SIM_POOL" gc >/dev/null 2>&1
+    if ! is_paused "$serial" && [ ! -f "$(flag_of "$serial")" ]; then
+        pass "paused flag with no live watcher: gc resumes the device"
+    else
+        fail "gc left a device paused with no watcher"
+    fi
+    teardown_pool
+}
+
+test_auto_pause_and_wake() {
+    setup_pool; make_avds; fast_idle 2; start_watcher
+    local out serial
+    out=$(acquire ap1 --avd avd_a 2>&1); serial=$(field "$out" UDID)
+    wait_for 'is_paused "$serial"' 10 || { fail "auto pause: an idle emulator was not paused"; stop_watcher; teardown_pool; return; }
+    pass "auto pause: an emulator nobody used for pause_after_seconds is paused"
+    use_cmd "$serial" 5
+    if wait_for '! is_paused "$serial"' 3; then
+        pass "auto wake: a command naming the serial wakes the paused emulator within 3 s"
+    else
+        fail "command naming the serial did not wake the emulator"
+    fi
+    sleep 3.5
+    if ! is_paused "$serial"; then pass "never paused while a command uses the device (3.5 s into a 5 s command)"; else fail "paused while a command was running"; fi
+    wait "$USE_PID" 2>/dev/null
+    wait_for 'is_paused "$serial"' 10 && pass "paused again after the command ended and the device went idle" || fail "not paused again after the command"
+    stop_watcher; teardown_pool
+}
+
+test_no_idle_flag() {
+    setup_pool; make_avds; fast_idle 1 2; start_watcher
+    local out serial out2 serial2
+    out=$(acquire ni1 --avd avd_a --no-idle 2>&1); serial=$(field "$out" UDID)
+    out2=$(acquire ni2 --avd avd_b --no-auto-shutdown 2>&1); serial2=$(field "$out2" UDID)
+    sleep 4.5
+    if ! is_paused "$serial" && serial_up "$serial"; then pass "--no-idle: never paused, never shut down"; else fail "--no-idle lease was paused or shut down"; fi
+    if serial_up "$serial2" && is_paused "$serial2"; then pass "--no-auto-shutdown: paused when idle, never shut down"; else fail "--no-auto-shutdown lease was not paused or was shut down"; fi
+    stop_watcher; teardown_pool
+}
+
+test_auto_shutdown_and_boot_on_use() {
+    setup_pool 4 10; make_avds; fast_idle 1 3; start_watcher
+    local out serial lease_file args
+    out=$(acquire sd1 --avd avd_a --motion 2>&1); serial=$(field "$out" UDID); lease_file="$AGENT_SIM_POOL_HOME/leases/$serial.json"
+    if wait_for '! serial_up "$serial" && grep -q "auto_off.: true" "$lease_file"' 40; then
+        pass "auto shutdown: an emulator idle for shutdown_after_seconds is stopped, its lease kept"
+    else
+        fail "auto shutdown did not stop the emulator or dropped the lease"; stop_watcher; teardown_pool; return
+    fi
+    python3 - "$lease_file" <<'PY'
+import json, sys
+from datetime import datetime, timedelta, timezone
+p = sys.argv[1]; l = json.load(open(p))
+l["acquired_at"] = (datetime.now(timezone.utc) - timedelta(hours=1)).replace(microsecond=0).isoformat()
+json.dump(l, open(p, "w"))
+PY
+    if "$SIM_POOL" gc 2>&1 | grep -q "DROPPED"; then fail "gc dropped an auto-shutdown lease"; else pass "gc keeps the lease of an auto-shutdown emulator long after its boot window"; fi
+    "$SIM_POOL" status | grep -q "power=off" && pass "status shows power=off" || fail "status does not show power=off"
+    use_cmd "$serial" 3
+    if wait_for 'serial_up "$serial"' 8 && wait_for '! grep -q "auto_off.: true" "$lease_file"' 8; then
+        args=$(cat "$FAKE_ANDROID_DIR/$serial.args")
+        [[ "$args" == *"-port ${serial#emulator-}"*"-vsync-rate 60 -cores 4"* ]] \
+            && pass "a command naming the serial boots the emulator again: same port, same motion flags" \
+            || fail "reboot used other flags: $args"
+    else
+        fail "emulator was not booted again by a command naming it"
+    fi
+    wait "$USE_PID" 2>/dev/null
+    # renew boots an auto-shutdown emulator too: the adb call of an agent working on an off device fails at once and the watcher can miss it
+    wait_for '! serial_up "$serial" && grep -q "auto_off.: true" "$lease_file"' 40 || { fail "renew test: emulator not shut down again"; stop_watcher; teardown_pool; return; }
+    "$SIM_POOL" renew --lease "$(field "$out" LEASE_ID)" >/dev/null 2>&1
+    if wait_for 'serial_up "$serial"' 8; then pass "renew on an auto-shutdown lease boots the emulator again"; else fail "renew did not boot the auto-shutdown emulator"; fi
+    stop_watcher; teardown_pool
+}
+
 test_acquire_boots_and_leases
 test_parallel_acquire_distinct
 test_release_kills_emulator
@@ -443,6 +660,16 @@ test_avds_spread
 test_init_android_reads_ini
 test_android_leases_do_not_count_as_ios_clones
 test_ios_acquire_output_unchanged
+test_emulator_flags_exact
+test_pause_resume_idempotent
+test_release_and_gc_resume_before_stop
+test_watcher_crash_recovers
+test_auto_pause_and_wake
+test_no_idle_flag
+test_auto_shutdown_and_boot_on_use
+test_resume_failure_keeps_flag_and_gc_retries
+test_paused_emulator_hidden_from_adb_is_not_dropped
+test_stop_never_kills_a_foreign_emulator
 
 echo ""
 echo "Android tests passed: $TESTS_PASSED"

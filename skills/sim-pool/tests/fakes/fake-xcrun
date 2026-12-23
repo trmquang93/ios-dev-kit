@@ -1,0 +1,24 @@
+#!/bin/bash
+# Stand-in for `xcrun`: simctl list devices -j (booted = the fake launchd_sim is alive), simctl shutdown.
+d="${FAKE_SIM_DIR:?}"
+if [ "${1:-}" = simctl ] && [ "${2:-}" = list ]; then
+  python3 - "$d" <<'PY'
+import json, os, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+devs = []
+for line in (d / "known").read_text().split():
+    pid = d / f"{line}.pid"
+    up = False
+    if pid.exists():
+        try:
+            os.kill(int(pid.read_text()), 0); up = True
+        except OSError:
+            pass
+    devs.append({"udid": line, "name": "iPhone Fake", "state": "Booted" if up else "Shutdown", "isAvailable": True})
+print(json.dumps({"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-0": devs}}))
+PY
+  exit 0
+fi
+if [ "${1:-}" = simctl ] && [ "${2:-}" = shutdown ]; then exec "$(dirname "$0")/simslim" shutdown "${3:-}"; fi
+exit 0

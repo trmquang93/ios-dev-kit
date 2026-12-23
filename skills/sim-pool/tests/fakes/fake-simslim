@@ -1,0 +1,21 @@
+#!/bin/bash
+# Stand-in for `simslim`: boot UDID / shutdown UDID. A "booted" simulator is a launchd_sim look-alike process
+# (argv0 "launchd_sim <dir>/Devices/<udid>/data/var/run/launchd_bootstrap.plist") with one child, as in a real tree.
+d="${FAKE_SIM_DIR:?}"; cmd="${1:-}"; udid="${2:-}"
+alive() { [ -f "$d/$udid.pid" ] && kill -0 "$(cat "$d/$udid.pid")" 2>/dev/null; }
+case "$cmd" in
+  boot)
+    alive && exit 0
+    echo "boot $udid" >> "$d/calls.log"
+    nohup bash -c "sleep 600 & exec -a 'launchd_sim $d/Devices/$udid/data/var/run/launchd_bootstrap.plist' sleep 600" >/dev/null 2>&1 &
+    echo $! > "$d/$udid.pid"
+    sleep 0.3 ;;
+  shutdown)
+    echo "shutdown $udid" >> "$d/calls.log"
+    if [ -f "$d/$udid.pid" ]; then
+      pid=$(cat "$d/$udid.pid")
+      [[ "$(ps -o stat= -p "$pid" 2>/dev/null)" == T* ]] && echo "shutdown-while-stopped $udid" >> "$d/calls.log"
+      pkill -KILL -P "$pid" 2>/dev/null; kill -KILL "$pid" 2>/dev/null; rm -f "$d/$udid.pid"
+    fi ;;
+esac
+exit 0
